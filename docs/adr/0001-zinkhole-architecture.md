@@ -65,7 +65,7 @@ This record describes the design as the code has it today. It replaces the earli
 - **Signals.** SIGTERM and SIGINT stop the server and cancel queries in flight; SIGHUP reloads; SIGUSR1 logs the queries per Outcome and the cache entries.
 - **Background tasks.** The list Refresh, the Sync loop and the HTTP port run beside the DNS listeners. If one of them ends on its own (a panic), the server stops with an error, so that systemd, OpenRC or Docker starts all of it again. An HTTP port whose listeners cannot be served at all is logged, and DNS goes on without it.
 - **Logging.** `tracing` to stderr, as text or JSON, with an optional line per query.
-- **TLS.** `rustls` with the `ring` provider and the Mozilla roots compiled in (`webpki-roots`), so no system certificate store is needed.
+- **TLS.** `rustls` with the `aws-lc-rs` provider, which prefers the post-quantum key exchange X25519MLKEM768, and the Mozilla roots compiled in (`webpki-roots`), so no system certificate store is needed.
 
 ## Build, release and install
 

@@ -37,7 +37,7 @@ check_tag() {
 }
 
 # A static musl binary for ARCH. Built on a machine of that architecture, so
-# ring's C parts need only musl-gcc (musl-tools), no cross-compiler.
+# aws-lc's C parts need only musl-gcc (musl-tools), no cross-compiler.
 binary() {
 	[ $# -eq 1 ] || die "usage: release.sh binary x86_64|aarch64"
 	case "$1" in

@@ -15,14 +15,14 @@
 #   docker buildx build --build-arg BINARY=dist --platform linux/amd64,linux/arm64 .
 # which expects dist/docker/linux/<arch>/zinkhole.
 
-ARG RUST_VERSION=1.99
-ARG ALPINE_VERSION=3.24.2
+ARG RUST_VERSION=1.100
+ARG ALPINE_VERSION=3.25.0
 # source: build here; dist: take the binary from dist/docker/<platform>/.
 ARG BINARY=source
 
 # --- A static musl binary, built from source --------------------------------
 FROM rust:${RUST_VERSION}-alpine AS binary-source
-# ring's C parts need a C compiler and musl's headers.
+# aws-lc's C parts need a C compiler and musl's headers.
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./

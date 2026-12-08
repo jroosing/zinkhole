@@ -12,44 +12,44 @@ publish = false
 arc-swap = "1.9.5"
 axum = { version = "0.8.9", default-features = false, features = ["http1"] }
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }
-clap = { version = "4.6.7", features = ["derive", "env"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
-getrandom = "0.4.3"
-hickory-net = { version = "0.26.3", features = ["dnssec-ring", "https-ring", "quic-ring", "webpki-roots"] }
-hickory-proto = { version = "0.26.3", default-features = false, features = ["std", "dnssec-ring"] }
+getrandom = "0.4.4"
+hickory-net = { version = "0.26.4", features = ["dnssec-aws-lc-rs", "https-aws-lc-rs", "quic-aws-lc-rs", "webpki-roots"] }
+hickory-proto = { version = "0.26.4", default-features = false, features = ["std", "dnssec-aws-lc-rs"] }
 hkdf = "0.13.0"
 hmac = "0.13.0"
-hyper = { version = "1.12.0", features = ["server", "http1"] }
+hyper = { version = "1.13.1", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "server", "http1", "service"] }
 indexmap = { version = "2.14.2", features = ["serde"] }
-ipnet = { version = "2.12.2", features = ["serde"] }
+ipnet = { version = "2.12.3", features = ["serde"] }
 moka = { version = "0.12.16", features = ["sync"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "gzip", "deflate"] }
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 secrecy = { version = "0.10.3", features = ["serde"] }
 serde = { version = "1.0.229", features = ["derive"] }
-sha2 = { version = "0.11.1", default-features = false }
+sha2 = { version = "0.11.3", default-features = false }
 socket2 = "0.6.5"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "fs", "io-util"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
-toml = { version = "1.2.1", features = ["preserve_order"] }
+toml = { version = "1.2.3", features = ["preserve_order"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std", "ansi", "json", "registry"] }
-url = { version = "2.5.8", features = ["serde"] }
-webpki-roots = "1.0.11"
+url = { version = "2.5.9", features = ["serde"] }
+webpki-roots = "1.0.12"
 
 [dev-dependencies]
-bytes = "1.12.1"
+bytes = "1.12.2"
 flate2 = "1.1.11"
-h2 = "0.4.20"
-http = "1.5.0"
+h2 = "0.4.21"
+http = "1.6.0"
 proptest = "1.12.0"
-rcgen = { version = "0.14.10", default-features = false, features = ["ring", "crypto"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "crypto"] }
 tempfile = "3.27.0"
-time = "0.3"
+time = "0.3.55"
 tokio = { version = "1.54.1", features = ["test-util"] }
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 
 # The safety bar (docs/adr/0001).
 [lints.rust]

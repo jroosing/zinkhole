@@ -223,17 +223,22 @@ async fn one_client_holds_at_most_four_tcp_connections() {
     server.stop().await;
 }
 
-#[tokio::test(start_paused = true)]
-async fn an_idle_tcp_connection_is_closed_after_five_seconds() {
+#[tokio::test]
+async fn an_idle_tcp_connection_is_closed_after_its_idle_time() {
     let server = start("").await;
     let mut stream = TcpStream::connect(server.address).await.unwrap();
     tcp_send(&mut stream, &query("nas.lan.")).await;
     tcp_receive(&mut stream).await;
-    let started = tokio::time::Instant::now();
+    // The server's idle time started when it answered, just before this.
+    let answered = tokio::time::Instant::now();
     let mut byte = [0u8; 1];
-    let read = tokio::time::timeout(Duration::from_secs(60), stream.read(&mut byte)).await;
+    let read = tokio::time::timeout(TCP_IDLE * 3, stream.read(&mut byte)).await;
     assert!(matches!(read, Ok(Ok(0))), "{read:?}");
-    assert!(started.elapsed() >= TCP_IDLE);
+    let waited = answered.elapsed();
+    assert!(
+        waited >= TCP_IDLE.mul_f32(0.9) && waited < TCP_IDLE * 2,
+        "{waited:?}"
+    );
     server.stop().await;
 }
 

@@ -34,7 +34,12 @@ const TCP_CONNECTIONS: usize = 16;
 const TCP_PER_CLIENT: usize = 4;
 /// For a whole query to arrive, or an answer to be written (RFC 7766 asks for
 /// seconds, not minutes).
+#[cfg(not(test))]
 const TCP_IDLE: Duration = Duration::from_secs(5);
+/// Shorter in tests, which wait for it on the real clock: tokio's paused
+/// clock can jump past it while bytes are still on their way.
+#[cfg(test)]
+const TCP_IDLE: Duration = Duration::from_secs(1);
 /// Queries answered per TCP connection before it is closed.
 const TCP_MAX_QUERIES: usize = 100;
 /// Bound sockets, not yet served.
