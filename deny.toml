@@ -26,7 +26,7 @@ allow = [
     "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.9
-# Licenses the crates will need as features land (rustls, ring, hickory).
+# Licenses the crates will need as features land (rustls, aws-lc, hickory).
 unused-allowed-license = "allow"
 
 [bans]

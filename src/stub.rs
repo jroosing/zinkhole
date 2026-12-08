@@ -266,7 +266,7 @@ async fn serve_tcp(listener: TcpListener, state: Arc<State>) {
 /// the roots that trust it.
 fn tls(name: &str, alpn: &[u8]) -> (tokio_rustls::TlsAcceptor, rustls::RootCertStore) {
     let (certificate, key, roots) = certificate(name);
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -596,7 +596,7 @@ impl DoqStub {
     /// answer, as an idle connection a server closed does.
     pub(crate) async fn start(behaviour: Behaviour, one_answer_per_connection: bool) -> DoqStub {
         let (certificate, key, roots) = certificate("doq.test");
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
         let certified =
             rustls::sign::CertifiedKey::from_der(vec![certificate], key, &provider).unwrap();
         let resolver = Arc::new(rustls::sign::SingleCertAndKey::from(certified));

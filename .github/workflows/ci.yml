@@ -52,7 +52,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
-      # ring's C parts need a musl C compiler; native runners need nothing else.
+      # aws-lc's C parts need a musl C compiler; native runners need nothing else.
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
       - run: rustup target add ${{ matrix.arch }}-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2

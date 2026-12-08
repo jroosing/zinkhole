@@ -124,8 +124,7 @@ impl Keys {
     /// That proof as a request carries it: in hex.
     fn proof(&self, nonce: &[u8; NONCE_LEN], have: Option<&str>) -> String {
         self.request_mac(nonce, have)
-            .map(|mac| hex::encode(&mac.finalize().into_bytes()))
-            .unwrap_or_default()
+            .map_or_else(String::new, |mac| hex::encode(&mac.finalize().into_bytes()))
     }
 
     /// True if `proof` (hex) is the proof for a request with `nonce` and
