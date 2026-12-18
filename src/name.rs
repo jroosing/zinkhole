@@ -1,61 +1,124 @@
-//! Domain names as the Policy compares them: lowercase ASCII, without the
-//! trailing dot.
+//! Domain names as the Policy compares them: [`DomainName`], which holds a
+//! name only in its normalized form, and [`NameMap`], which finds what is
+//! kept for a name or for the names above it.
+
+use std::borrow::Borrow;
+use std::collections::HashMap;
+use std::fmt;
+
+use hickory_proto::rr::Name;
 
 /// The longest name DNS allows, without the trailing dot.
-pub const MAX_LEN: usize = 253;
+const MAX_LEN: usize = 253;
 /// The longest label DNS allows.
-pub const MAX_LABEL_LEN: usize = 63;
+const MAX_LABEL_LEN: usize = 63;
 
-/// `text` lowercased and without a trailing dot, if it is a valid name:
-/// labels of 1 to [`MAX_LABEL_LEN`] letters, digits, hyphens or underscores
-/// (lists contain names like `_dmarc.example.com`), at most [`MAX_LEN`]
-/// characters in all.
-#[must_use]
-pub fn normalize(text: &str) -> Option<String> {
-    let name = without_dot(text);
-    check(name).is_ok().then(|| name.to_ascii_lowercase())
-}
+/// A domain name in lowercase, without the trailing dot. However a name is
+/// written, in a list, in the config or in a query, it has this one form.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DomainName(Box<str>);
 
-/// `text` lowercased and without a trailing dot, not checked: the form
-/// [`check`] and [`check_hostname`] take.
-#[must_use]
-pub fn lowercase(text: &str) -> String {
-    without_dot(text).to_ascii_lowercase()
-}
-
-/// Checks that `name` (no trailing dot) is a valid name, by the rules of
-/// [`normalize`].
-///
-/// # Errors
-///
-/// What is wrong with the name.
-pub fn check(name: &str) -> Result<(), String> {
-    check_lengths(name)?;
-    let valid = |byte| is_hostname_byte(byte) || byte == b'_';
-    if !name.split('.').all(|label| label.bytes().all(valid)) {
-        return Err("only letters, digits, hyphens, underscores and dots".to_owned());
+impl DomainName {
+    /// `text` as a name: labels of 1 to 63 letters, digits, hyphens or
+    /// underscores (lists contain names like `_dmarc.example.com`), at most
+    /// 253 characters in all. None if it is no name.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<DomainName> {
+        DomainName::zone(text).ok()
     }
-    Ok(())
+
+    /// Like [`DomainName::parse`], saying what is wrong.
+    ///
+    /// # Errors
+    ///
+    /// What is wrong with the name.
+    pub fn zone(text: &str) -> Result<DomainName, String> {
+        let name = without_dot(text);
+        check_lengths(name)?;
+        let valid = |byte| is_hostname_byte(byte) || byte == b'_';
+        if !name.split('.').all(|label| label.bytes().all(valid)) {
+            return Err("only letters, digits, hyphens, underscores and dots".to_owned());
+        }
+        Ok(DomainName::normalized(name))
+    }
+
+    /// `text` as a hostname. Stricter than [`DomainName::parse`], which
+    /// takes what lists and zones hold: a hostname has no underscores, and no
+    /// hyphen at either end of a label.
+    ///
+    /// # Errors
+    ///
+    /// What is wrong with the name.
+    pub fn hostname(text: &str) -> Result<DomainName, String> {
+        let name = without_dot(text);
+        check_lengths(name)?;
+        for label in name.split('.') {
+            if label.starts_with('-') || label.ends_with('-') {
+                return Err("a label may not start or end with a hyphen".to_owned());
+            }
+            if !label.bytes().all(is_hostname_byte) {
+                return Err("only letters, digits, hyphens and dots".to_owned());
+            }
+        }
+        Ok(DomainName::normalized(name))
+    }
+
+    /// The name in a DNS message. Not checked further: a query may ask for
+    /// any name, and one that could not be in a list simply matches nothing.
+    /// None if a label holds a `.`, which has no unambiguous text form.
+    #[must_use]
+    pub fn from_wire(name: &Name) -> Option<DomainName> {
+        let mut text = String::with_capacity(name.len());
+        for label in name {
+            if label.contains(&b'.') {
+                return None;
+            }
+            if !text.is_empty() {
+                text.push('.');
+            }
+            text.push_str(&String::from_utf8_lossy(label));
+        }
+        text.make_ascii_lowercase();
+        Some(DomainName(text.into()))
+    }
+
+    fn normalized(name: &str) -> DomainName {
+        DomainName(name.to_ascii_lowercase().into())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// True for a name of one label, such as `printer` or `com`. The root
+    /// has none.
+    #[must_use]
+    pub fn is_single_label(&self) -> bool {
+        !self.0.is_empty() && !self.0.contains('.')
+    }
+
+    /// The names above this one, nearest first: `a.b.lan` gives `b.lan`,
+    /// `lan`.
+    fn parents(&self) -> impl Iterator<Item = &str> {
+        self.0
+            .match_indices('.')
+            .filter_map(|(dot, _)| self.0.get(dot + 1..))
+    }
 }
 
-/// Checks that `name` (no trailing dot) is a hostname. Stricter than
-/// [`check`], which takes what lists and zones hold: a hostname has no
-/// underscores, and no hyphen at either end of a label.
-///
-/// # Errors
-///
-/// What is wrong with the name.
-pub fn check_hostname(name: &str) -> Result<(), String> {
-    check_lengths(name)?;
-    for label in name.split('.') {
-        if label.starts_with('-') || label.ends_with('-') {
-            return Err("a label may not start or end with a hyphen".to_owned());
-        }
-        if !label.bytes().all(is_hostname_byte) {
-            return Err("only letters, digits, hyphens and dots".to_owned());
-        }
+impl fmt::Display for DomainName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
     }
-    Ok(())
+}
+
+/// Lets a [`NameMap`] look up a part of a name without copying it. Equal and
+/// hashed as its text is, as `Borrow` asks.
+impl Borrow<str> for DomainName {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
 }
 
 /// The lengths every name keeps to: its own, and each label's.
@@ -81,34 +144,94 @@ fn is_hostname_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'-'
 }
 
-/// True if `name` equals `zone` or is below it (`a.b.lan` is below `lan`).
-#[must_use]
-pub fn is_at_or_below(name: &str, zone: &str) -> bool {
-    match name.strip_suffix(zone) {
-        Some("") => true,
-        Some(rest) => rest.ends_with('.'),
-        None => false,
+/// Something kept per name. A lookup costs at most one hash lookup per label
+/// of the name asked for.
+///
+/// The standard `HashMap` hashes with a key chosen at random per process, so
+/// a list cannot be crafted to make lookups slow.
+#[derive(Debug, Clone)]
+pub struct NameMap<V>(HashMap<DomainName, V>);
+
+impl<V> Default for NameMap<V> {
+    fn default() -> Self {
+        NameMap(HashMap::new())
     }
 }
 
-/// The names above `name`, nearest first: `a.b.lan` gives `b.lan`, `lan`.
-pub fn parents(name: &str) -> impl Iterator<Item = &str> {
-    name.match_indices('.')
-        .filter_map(|(dot, _)| name.get(dot + 1..))
+impl<V> NameMap<V> {
+    /// What is kept for `name` itself.
+    #[must_use]
+    pub fn get(&self, name: &DomainName) -> Option<&V> {
+        self.0.get(name)
+    }
+
+    /// What is kept for the names above `name`, nearest first.
+    pub fn above(&self, name: &DomainName) -> impl Iterator<Item = &V> {
+        name.parents().filter_map(|parent| self.0.get(parent))
+    }
+
+    /// What is kept for `name`, else for the nearest name above it.
+    #[must_use]
+    pub fn nearest(&self, name: &DomainName) -> Option<&V> {
+        self.get(name).or_else(|| self.above(name).next())
+    }
+
+    pub fn insert(&mut self, name: DomainName, value: V) {
+        self.0.insert(name, value);
+    }
+
+    /// What is kept for `name`, `V::default()` if there was nothing yet.
+    pub fn or_default(&mut self, name: DomainName) -> &mut V
+    where
+        V: Default,
+    {
+        self.0.entry(name).or_default()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Returns memory the map no longer needs, once it is complete.
+    pub fn shrink_to_fit(&mut self) {
+        self.0.shrink_to_fit();
+    }
+}
+
+impl<V> FromIterator<(DomainName, V)> for NameMap<V> {
+    fn from_iter<I: IntoIterator<Item = (DomainName, V)>>(entries: I) -> Self {
+        NameMap(entries.into_iter().collect())
+    }
+}
+
+/// The name a query for `text` asks for, for tests.
+#[cfg(test)]
+pub(crate) fn name(text: &str) -> DomainName {
+    DomainName::from_wire(&Name::from_ascii(text).unwrap()).unwrap()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn parsed(text: &str) -> Option<String> {
+        DomainName::parse(text).map(|name| name.to_string())
+    }
+
     #[test]
-    fn normalize_lowercases_and_rejects_invalid_names() {
+    fn a_name_is_lowercase_without_the_root_dot_and_valid() {
         assert_eq!(
-            normalize("Ads.Example.COM.").as_deref(),
+            parsed("Ads.Example.COM.").as_deref(),
             Some("ads.example.com")
         );
         assert_eq!(
-            normalize("_dmarc.example.com").as_deref(),
+            parsed("_dmarc.example.com").as_deref(),
             Some("_dmarc.example.com")
         );
         for bad in [
@@ -121,20 +244,27 @@ mod tests {
             "ex!ample.com",
             "über.de",
         ] {
-            assert_eq!(normalize(bad), None, "{bad}");
+            assert_eq!(parsed(bad), None, "{bad}");
         }
-        assert_eq!(normalize(&"a".repeat(64)), None);
-        assert!(normalize(&"a".repeat(63)).is_some());
+        assert_eq!(parsed(&"a".repeat(64)), None);
+        assert!(parsed(&"a".repeat(63)).is_some());
         let long = vec!["a".repeat(63); 4].join(".");
-        assert_eq!(normalize(&long), None);
+        assert_eq!(parsed(&long), None);
     }
 
     #[test]
     fn a_hostname_is_stricter_than_a_name() {
         for good in ["nas.lan", "a-b.example.com", "1.168.192.in-addr.arpa", "x"] {
-            assert_eq!(check_hostname(good), Ok(()), "{good}");
-            assert!(normalize(good).is_some(), "a hostname is a name: {good}");
+            assert_eq!(
+                DomainName::hostname(good).ok(),
+                DomainName::parse(good),
+                "{good}"
+            );
         }
+        assert_eq!(
+            DomainName::hostname("NAS.Lan.").unwrap().as_str(),
+            "nas.lan"
+        );
         for (bad, why) in [
             ("_dmarc.example.com", "only letters"),
             ("-a.lan", "hyphen"),
@@ -142,24 +272,23 @@ mod tests {
             ("a..lan", "each label"),
             ("", "each label"),
         ] {
-            let error = check_hostname(bad).unwrap_err();
+            let error = DomainName::hostname(bad).unwrap_err();
             assert!(error.contains(why), "{bad}: {error}");
         }
         // The limits are the ones every name has.
         let label = "a".repeat(MAX_LABEL_LEN);
-        assert_eq!(check_hostname(&label), Ok(()));
-        assert!(check_hostname(&format!("{label}a")).is_err());
+        assert!(DomainName::hostname(&label).is_ok());
+        assert!(DomainName::hostname(&format!("{label}a")).is_err());
         let longest = vec!["a".repeat(MAX_LABEL_LEN); 4].join(".");
         assert!(longest.len() > MAX_LEN);
-        assert!(check_hostname(&longest).unwrap_err().contains("253"));
-        assert_eq!(lowercase("NAS.Lan."), "nas.lan");
+        assert!(DomainName::hostname(&longest).unwrap_err().contains("253"));
     }
 
     #[test]
     fn a_name_may_have_what_a_hostname_may_not() {
         for name in ["_msdcs.corp.lan", "_dmarc.example.com", "-a.lan", "a-.lan"] {
-            assert_eq!(check(name), Ok(()), "{name}");
-            assert!(check_hostname(name).is_err(), "{name}");
+            assert!(DomainName::zone(name).is_ok(), "{name}");
+            assert!(DomainName::hostname(name).is_err(), "{name}");
         }
         for (bad, why) in [
             ("a b.lan", "only letters"),
@@ -167,21 +296,38 @@ mod tests {
             ("a..lan", "each label"),
             ("", "each label"),
         ] {
-            assert!(check(bad).unwrap_err().contains(why), "{bad}");
+            assert!(DomainName::zone(bad).unwrap_err().contains(why), "{bad}");
         }
     }
 
     #[test]
-    fn at_or_below_matches_whole_labels() {
-        assert!(is_at_or_below("lan", "lan"));
-        assert!(is_at_or_below("nas.lan", "lan"));
-        assert!(!is_at_or_below("plan", "lan"));
-        assert!(!is_at_or_below("lan", "nas.lan"));
+    fn a_name_from_a_message_is_the_one_in_the_lists() {
+        assert_eq!(name("NAS.Lan."), DomainName::parse("nas.lan").unwrap());
+        assert_eq!(DomainName::from_wire(&Name::root()).unwrap().as_str(), "");
+        let dotted = Name::from_labels(vec![b"a.b".as_slice(), b"lan".as_slice()]).unwrap();
+        assert_eq!(DomainName::from_wire(&dotted), None);
     }
 
     #[test]
-    fn parents_go_up_one_label_at_a_time() {
-        assert_eq!(parents("a.b.lan").collect::<Vec<_>>(), ["b.lan", "lan"]);
-        assert_eq!(parents("lan").count(), 0);
+    fn single_labels() {
+        assert!(name("printer.").is_single_label());
+        assert!(!name("nas.lan.").is_single_label());
+        assert!(!name(".").is_single_label());
+    }
+
+    #[test]
+    fn the_nearest_name_above_wins_and_only_whole_labels_count() {
+        let map: NameMap<&str> = ["lan", "iot.lan"]
+            .into_iter()
+            .map(|zone| (name(zone), zone))
+            .collect();
+        assert_eq!(map.nearest(&name("cam.iot.lan")), Some(&"iot.lan"));
+        assert_eq!(map.nearest(&name("iot.lan")), Some(&"iot.lan"));
+        assert_eq!(map.nearest(&name("nas.lan")), Some(&"lan"));
+        assert_eq!(map.nearest(&name("plan")), None);
+        assert_eq!(map.nearest(&name(".")), None);
+        let above: Vec<_> = map.above(&name("a.b.iot.lan")).collect();
+        assert_eq!(above, [&"iot.lan", &"lan"], "nearest first");
+        assert_eq!(map.above(&name("lan")).count(), 0, "not the name itself");
     }
 }

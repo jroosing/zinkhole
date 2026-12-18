@@ -22,7 +22,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::config::Network;
+use crate::clients::AllowedClients;
 use crate::listen::{self, Admitted, BindError, Limits, Unbound};
 use crate::metrics::{self, Snapshot};
 use crate::resolver::Resolver;
@@ -55,9 +55,9 @@ impl MetricsSource {
         let policy = self.resolver.policy();
         metrics::render(&Snapshot {
             queries: self.resolver.queries(),
-            upstream: self.resolver.forwarder().server_metrics(),
+            upstream: self.resolver.lookups().forwarder().server_metrics(),
             counts: policy.counts(),
-            cache_entries: self.resolver.cache().entry_count(),
+            cache_entries: self.resolver.lookups().cache_entries(),
             lists: policy.lists(),
             state: &self.state,
         })
@@ -110,7 +110,7 @@ impl HttpListeners {
     }
 }
 
-/// Serves `router` on `listeners` to `allow_clients` until `shutdown`.
+/// Serves `router` on `listeners` to the `allowed` clients until `shutdown`.
 ///
 /// # Errors
 ///
@@ -118,7 +118,7 @@ impl HttpListeners {
 pub async fn serve(
     listeners: HttpListeners,
     router: Router,
-    allow_clients: Vec<Network>,
+    allowed: AllowedClients,
     shutdown: CancellationToken,
 ) -> io::Result<()> {
     let listeners = listeners
@@ -126,14 +126,13 @@ pub async fn serve(
         .into_iter()
         .map(TcpListener::from_std)
         .collect::<io::Result<Vec<_>>>()?;
-    let allow_clients: Arc<[Network]> = allow_clients.into();
     let limits = Limits::new(CONNECTIONS, PER_CLIENT);
     let tasks = TaskTracker::new();
     for listener in listeners {
         tasks.spawn(accept(
             listener,
             router.clone(),
-            Arc::clone(&allow_clients),
+            allowed.clone(),
             Arc::clone(&limits),
             tasks.clone(),
             shutdown.clone(),
@@ -147,13 +146,12 @@ pub async fn serve(
 async fn accept(
     listener: TcpListener,
     router: Router,
-    allow_clients: Arc<[Network]>,
+    allowed: AllowedClients,
     limits: Arc<Limits>,
     tasks: TaskTracker,
     shutdown: CancellationToken,
 ) {
-    let allowed = |client| allow_clients.iter().any(|network| network.contains(client));
-    while let Some(admitted) = listen::accept(&listener, "http", allowed, &limits, &shutdown).await
+    while let Some(admitted) = listen::accept(&listener, "http", &allowed, &limits, &shutdown).await
     {
         let Admitted {
             stream,

@@ -4,6 +4,7 @@
 pub mod answer;
 pub mod cache;
 pub mod client;
+pub mod clients;
 pub mod config;
 pub mod domain_set;
 pub mod healthcheck;
@@ -13,6 +14,7 @@ pub mod listen;
 pub mod lists;
 pub mod local;
 pub mod logging;
+pub mod lookups;
 pub mod metrics;
 pub mod name;
 pub mod policy;

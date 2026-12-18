@@ -6,15 +6,19 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::Bytes;
 use hickory_proto::dnssec::rdata::DNSSECRData;
 use hickory_proto::op::{Message, MessageType, ResponseCode};
-use hickory_proto::rr::rdata::A;
+use hickory_proto::rr::rdata::{A, CNAME};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::task::JoinHandle;
+
+use crate::answer;
+use crate::lookups::{ForwardError, Forwarder, Target};
 
 /// What a stub does with each query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -661,5 +665,83 @@ impl DoqStub {
 impl Drop for DoqStub {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// In memory
+
+/// What the [`TestForwarder`] does with every query.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Scripted {
+    /// One A record, 1.2.3.4, TTL 300.
+    Answer,
+    /// A CNAME to `cdn.tracker.net`, then its A record.
+    Alias,
+    /// No server answers.
+    Fail,
+    /// The server answers SERVFAIL.
+    ServFail,
+    /// The answer fails DNSSEC validation.
+    Bogus,
+    /// Answers after this long.
+    Slow(Duration),
+}
+
+/// Upstream servers in memory: no sockets.
+#[derive(Debug)]
+pub(crate) struct TestForwarder {
+    scripted: Mutex<Scripted>,
+    calls: AtomicUsize,
+    /// Every query sent, with its target.
+    pub(crate) sent: Mutex<Vec<(Message, Target)>>,
+}
+
+impl TestForwarder {
+    pub(crate) fn new(scripted: Scripted) -> TestForwarder {
+        TestForwarder {
+            scripted: Mutex::new(scripted),
+            calls: AtomicUsize::new(0),
+            sent: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn set(&self, scripted: Scripted) {
+        *self.scripted.lock().unwrap() = scripted;
+    }
+
+    pub(crate) fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl Forwarder for TestForwarder {
+    async fn forward(&self, query: Message, target: Target) -> Result<Message, ForwardError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.sent.lock().unwrap().push((query.clone(), target));
+        let scripted = *self.scripted.lock().unwrap();
+        let owner = query.queries[0].name().clone();
+        let mut answer = answer::response(&query, ResponseCode::NoError);
+        let a = |name: Name| Record::from_rdata(name, 300, RData::A(A(Ipv4Addr::new(1, 2, 3, 4))));
+        match scripted {
+            Scripted::Answer => answer.answers.push(a(owner)),
+            Scripted::Alias => {
+                let target = Name::from_str("cdn.tracker.net.").unwrap();
+                answer.answers.push(Record::from_rdata(
+                    owner,
+                    300,
+                    RData::CNAME(CNAME(target.clone())),
+                ));
+                answer.answers.push(a(target));
+            }
+            Scripted::Fail => return Err(ForwardError::NoAnswer),
+            Scripted::ServFail => answer.metadata.response_code = ResponseCode::ServFail,
+            Scripted::Bogus => return Err(ForwardError::Bogus),
+            Scripted::Slow(delay) => {
+                tokio::time::sleep(delay).await;
+                answer.answers.push(a(owner));
+            }
+        }
+        Ok(answer)
     }
 }

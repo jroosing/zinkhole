@@ -2,8 +2,7 @@
 
 use super::*;
 use crate::config::Source;
-use crate::policy::{ListKind, ListsBuilder, Sources};
-use crate::rules;
+use crate::lists::Sources;
 
 #[test]
 fn every_outcome_has_its_own_counter() {
@@ -38,13 +37,7 @@ fn sample_lists() -> Arc<Lists> {
         ],
         allowlists: vec![],
     };
-    let mut builder = ListsBuilder::new(sources);
-    for rule in rules::parse_line("ads.example").rules {
-        builder.add(ListKind::Block, &rule);
-    }
-    builder.source_done(true);
-    builder.source_done(false);
-    Arc::new(builder.finish())
+    Arc::new(Lists::from_texts(&sources, &[Some("ads.example"), None]))
 }
 
 fn render_sample(state: &State) -> String {
@@ -140,15 +133,13 @@ fn no_two_samples_share_a_series() {
         .to_vec(),
         allowlists: vec![Source::try_from("https://pgl.example/list?a=1".to_owned()).unwrap()],
     };
-    let mut builder = ListsBuilder::new(sources);
-    (0..3).for_each(|_| builder.source_done(true));
     let queries = Queries::default();
     let text = render(&Snapshot {
         queries: &queries,
         upstream: Vec::new(),
         counts: Counts::default(),
         cache_entries: 0,
-        lists: Arc::new(builder.finish()),
+        lists: Arc::new(Lists::from_texts(&sources, &[Some(""); 3])),
         state: &State::default(),
     });
     let series: Vec<&str> = text

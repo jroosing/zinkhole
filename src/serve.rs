@@ -17,33 +17,31 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use tokio::sync::Notify;
 use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
-use crate::cache::Cache;
 use crate::client::ClientError;
-use crate::config::{self, Config, PolicySettings, Role};
+use crate::clients::AllowedClients;
+use crate::config::{self, Config};
 use crate::http::{self, HttpListeners, MetricsSource};
 use crate::listen::BindError;
 use crate::lists::Loader;
 use crate::logging::Logging;
+use crate::lookups::{Forwarder, Lookups};
 use crate::metrics;
 use crate::policy::Policy;
 use crate::refresh;
-use crate::resolver::{Forwarder, Resolver};
+use crate::resolver::Resolver;
 use crate::server::{self, Listeners};
-use crate::settings::InForce;
-use crate::sync::{self, Origin, Replica, Syncer};
+use crate::settings::{self, InForce, RoleChanged};
 use crate::upstream::Upstream;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
-    #[error("cannot serve the Policy settings: {0}")]
-    Publish(#[from] sync::PublishError),
+    #[error(transparent)]
+    Settings(#[from] settings::StartError),
     #[error(transparent)]
     Bind(#[from] BindError),
     #[error(transparent)]
@@ -72,8 +70,6 @@ pub async fn run(
     controls: Controls,
     shutdown: CancellationToken,
 ) -> Result<(), ServeError> {
-    let resolver = Arc::new(resolver(&config, Upstream::new(&config.upstream)));
-    resolver.log_queries(config.log.queries);
     let loader = Loader::new()?;
     let addresses: Vec<SocketAddr> = config
         .server
@@ -87,64 +83,37 @@ pub async fn run(
     }
     let http_listeners = bind_http(&config)?;
     let state = Arc::new(metrics::State::new(config.role()));
-    let Roles {
-        settings,
-        origin,
-        replica,
-    } = Roles::of(&config, &state)?;
-    let (in_force, refresh_changes) = InForce::new(Arc::clone(resolver.policy()), &settings);
-    let in_force = Arc::new(in_force);
+    let in_force = Arc::new(InForce::start(&config, &state)?);
+    let resolver = Arc::new(resolver(
+        &config,
+        Arc::clone(in_force.policy()),
+        Upstream::new(&config.upstream),
+    ));
+    resolver.log_queries(config.log.queries);
 
     let refresh = tokio::spawn(refresh::run(
-        Arc::clone(resolver.policy()),
+        Arc::clone(in_force.policy()),
         loader,
-        refresh_changes,
+        in_force.refresh_settings(),
         Arc::clone(&state),
         shutdown.clone(),
     ));
     let http = http_listeners.map(|listeners| {
-        let router = http_router(&resolver, &state, origin.as_ref(), &listeners);
+        let router = http_router(&resolver, &state, in_force.router(), &listeners);
         tokio::spawn(http::serve(
             listeners,
             router,
-            config.server.allow_clients.clone(),
+            AllowedClients::of(&config.server),
             shutdown.clone(),
         ))
     });
-    let sync_now = Arc::new(Notify::new());
-    let syncing = replica.map(|starting| {
-        let Starting {
-            replica,
-            have,
-            interval,
-        } = starting;
-        tracing::info!(
-            origin = %replica.origin(),
-            "syncing the Policy settings every {} s",
-            interval.as_secs()
-        );
-        let syncer = Syncer {
-            replica,
-            server: config.server.clone(),
-            in_force: Arc::clone(&in_force),
-            have,
-            interval,
-            now: Arc::clone(&sync_now),
-            metrics: Arc::clone(&state),
-        };
-        tokio::spawn(syncer.run(shutdown.clone()))
-    });
+    let syncing = in_force.syncing(shutdown.clone()).map(tokio::spawn);
     let mut serving = tokio::spawn(server::serve(
         listeners,
         Arc::clone(&resolver),
         shutdown.clone(),
     ));
-    let role = match (origin, config.role()) {
-        (Some(origin), _) => RoleHooks::Origin(origin),
-        (None, Role::Replica) => RoleHooks::Replica(sync_now),
-        (None, _) => RoleHooks::Alone,
-    };
-    let reloader = Reloader::new(path, config, in_force, role, logging);
+    let reloader = Reloader::new(path, config, in_force, logging);
 
     let mut beside = Beside {
         refresh: Background::new("the list refresh", Some(refresh)),
@@ -293,20 +262,20 @@ impl<T> Background<T> {
 fn http_router(
     resolver: &Arc<Resolver<Upstream>>,
     state: &Arc<metrics::State>,
-    origin: Option<&Arc<Origin>>,
+    sync: Option<axum::Router>,
     listeners: &HttpListeners,
 ) -> axum::Router {
     let router = http::metrics_router(MetricsSource {
         resolver: Arc::clone(resolver),
         state: Arc::clone(state),
     });
-    let Some(origin) = origin else {
+    let Some(sync) = sync else {
         return router;
     };
     for address in listeners.addresses() {
         tracing::info!("serving the Policy settings to replicas on http://{address}/sync");
     }
-    router.merge(Arc::clone(origin).router())
+    router.merge(sync)
 }
 
 /// The HTTP port's listeners, if there is one.
@@ -322,99 +291,13 @@ fn bind_http(config: &Config) -> Result<Option<HttpListeners>, BindError> {
     Ok(Some(bound))
 }
 
-/// What the sync role brings: the Policy settings to start with, and the
-/// origin or the replica.
-struct Roles {
-    settings: PolicySettings,
-    origin: Option<Arc<Origin>>,
-    replica: Option<Starting>,
-}
-
-/// A replica as it starts.
-struct Starting {
-    replica: Replica,
-    /// The `ETag` of the saved settings it starts with, if it has any.
-    have: Option<String>,
-    interval: Duration,
-}
-
-impl Roles {
-    fn of(config: &Config, state: &Arc<metrics::State>) -> Result<Roles, ServeError> {
-        Ok(match &config.sync {
-            None => Roles {
-                settings: config.policy_settings(),
-                origin: None,
-                replica: None,
-            },
-            Some(config::Sync::Origin { secret }) => {
-                let settings = config.policy_settings();
-                let origin = Origin::new(secret, &settings, Arc::clone(state))?;
-                Roles {
-                    settings,
-                    origin: Some(Arc::new(origin)),
-                    replica: None,
-                }
-            }
-            // A replica starts from the settings it saved, if any, until it
-            // syncs.
-            Some(config::Sync::Replica {
-                secret,
-                origin,
-                interval_secs,
-                state_dir,
-            }) => {
-                let replica = Replica::new(&origin.0, secret, state_dir)?;
-                if let Err(error) = replica.check_state_dir() {
-                    tracing::error!(
-                        dir = %state_dir.display(),
-                        %error,
-                        "cannot save synced settings here: a restart while the origin is down would start without them"
-                    );
-                    state.state_file(false);
-                }
-                let (settings, have) = saved_settings(&replica, &config.server);
-                Roles {
-                    settings,
-                    origin: None,
-                    replica: Some(Starting {
-                        replica,
-                        have,
-                        interval: Duration::from_secs(u64::from(*interval_secs)),
-                    }),
-                }
-            }
-        })
-    }
-}
-
-/// The settings a replica saved, if they are valid here, with their `ETag`;
-/// else empty settings until the first sync.
-fn saved_settings(replica: &Replica, server: &config::Server) -> (PolicySettings, Option<String>) {
-    let file = replica.state_file().display();
-    match replica.load_state() {
-        Ok(Some(saved)) => match server.synced_settings(&saved.text) {
-            Ok(settings) => {
-                tracing::info!(%file, "starting from the settings synced earlier");
-                return (settings, Some(saved.etag));
-            }
-            Err(error) => {
-                tracing::warn!(%file, "the settings synced earlier are invalid here: {error}");
-            }
-        },
-        Ok(None) => tracing::info!("no settings synced yet; blocking starts with the first sync"),
-        Err(error) => tracing::warn!(%file, %error, "cannot use the settings synced earlier"),
-    }
-    (PolicySettings::default(), None)
-}
-
-/// The Resolver for `config`, asking `forwarder` what it cannot answer.
-pub fn resolver<F: Forwarder>(config: &Config, forwarder: F) -> Resolver<F> {
+/// The Resolver for `config`, answering by `policy` and asking `forwarder`
+/// what it cannot answer.
+pub fn resolver<F: Forwarder>(config: &Config, policy: Arc<Policy>, forwarder: F) -> Resolver<F> {
     Resolver::new(
-        Arc::new(Policy::new(&config.policy_settings())),
-        Cache::new(&config.cache),
-        forwarder,
-        config.server.allow_clients.clone(),
-        usize::try_from(config.upstream.max_in_flight).unwrap_or(usize::MAX),
+        policy,
+        Lookups::new(config, forwarder),
+        AllowedClients::of(&config.server),
     )
 }
 
@@ -423,19 +306,8 @@ pub fn resolver<F: Forwarder>(config: &Config, forwarder: F) -> Resolver<F> {
 pub enum ReloadError {
     #[error(transparent)]
     Config(#[from] config::Error),
-    #[error("changing the sync role (from {from} to {to}) needs a restart")]
-    RoleChanged { from: Role, to: Role },
-}
-
-/// What a Reload does for this instance's role.
-#[derive(Debug)]
-pub enum RoleHooks {
-    /// Puts the file's Policy settings in force.
-    Alone,
-    /// Also serves them to the replicas.
-    Origin(Arc<Origin>),
-    /// Keeps the synced settings, and syncs at once.
-    Replica(Arc<Notify>),
+    #[error(transparent)]
+    RoleChanged(#[from] RoleChanged),
 }
 
 /// Applies the config file again, as far as it can while running.
@@ -446,7 +318,6 @@ pub struct Reloader {
     /// it says.
     started: Config,
     in_force: Arc<InForce>,
-    role: RoleHooks,
     logging: Option<Logging>,
 }
 
@@ -456,14 +327,12 @@ impl Reloader {
         path: PathBuf,
         started: Config,
         in_force: Arc<InForce>,
-        role: RoleHooks,
         logging: Option<Logging>,
     ) -> Reloader {
         Reloader {
             path,
             started,
             in_force,
-            role,
             logging,
         }
     }
@@ -475,21 +344,7 @@ impl Reloader {
     /// The file is invalid or changes the sync role; nothing changed then.
     pub fn reload<F: Forwarder>(&self, resolver: &Resolver<F>) -> Result<(), ReloadError> {
         let new = Config::load(&self.path)?;
-        let (from, to) = (self.started.role(), new.role());
-        if from != to {
-            return Err(ReloadError::RoleChanged { from, to });
-        }
-        match &self.role {
-            RoleHooks::Alone => self.in_force.apply(&new.policy_settings()),
-            RoleHooks::Origin(origin) => {
-                let settings = new.policy_settings();
-                self.in_force.apply(&settings);
-                if let Err(error) = origin.publish(&settings) {
-                    tracing::error!(%error, "cannot serve the new settings to the replicas");
-                }
-            }
-            RoleHooks::Replica(sync_now) => sync_now.notify_one(),
-        }
+        self.in_force.reload(&new)?;
         if let Some(logging) = &self.logging {
             logging.set_level(new.log.level);
         }
@@ -513,7 +368,7 @@ impl Reloader {
             ("cache", old.cache != new.cache),
             ("http", old.http != new.http),
             ("log.format", old.log.format != new.log.format),
-            ("sync", sync_changed(old.sync.as_ref(), new.sync.as_ref())),
+            ("sync", old.sync != new.sync),
         ]
         .into_iter()
         .filter_map(|(section, changed)| changed.then_some(section))
@@ -521,36 +376,11 @@ impl Reloader {
     }
 }
 
-/// True if the sync settings differ (the role is checked before). The secret
-/// is compared in constant time.
-fn sync_changed(old: Option<&config::Sync>, new: Option<&config::Sync>) -> bool {
-    use config::Sync::{Origin, Replica};
-    match (old, new) {
-        (None, None) => false,
-        (Some(Origin { secret: a }), Some(Origin { secret: b })) => !a.same_as(b),
-        (
-            Some(Replica {
-                secret: a,
-                origin: origin_a,
-                interval_secs: interval_a,
-                state_dir: dir_a,
-            }),
-            Some(Replica {
-                secret: b,
-                origin: origin_b,
-                interval_secs: interval_b,
-                state_dir: dir_b,
-            }),
-        ) => origin_a != origin_b || interval_a != interval_b || dir_a != dir_b || !a.same_as(b),
-        _ => true,
-    }
-}
-
 /// The SIGUSR1 summary: the queries per Outcome, every one of them, and
 /// the cache entries.
 fn log_summary<F: Forwarder>(resolver: &Resolver<F>) {
     tracing::info!(
-        cache_entries = resolver.cache().entry_count(),
+        cache_entries = resolver.lookups().cache_entries(),
         "queries since start: {}",
         summary(resolver.queries())
     );

@@ -23,8 +23,10 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use crate::clients;
 use crate::listen::{self, Admitted, BindError, Limits, Unbound};
-use crate::resolver::{Forwarder, Resolver, Transport};
+use crate::lookups::Forwarder;
+use crate::resolver::{Resolver, Transport};
 
 /// Larger queries are dropped; real ones are well under 512 bytes.
 pub const MAX_QUERY_LEN: usize = 4096;
@@ -156,11 +158,10 @@ async fn serve_udp<F: Forwarder + 'static>(
         let Some(query) = buffer.get(..len).filter(|_| len <= MAX_QUERY_LEN) else {
             continue;
         };
-        let client = listen::client(from);
+        let client = clients::client(from);
         // Before anything is done for it: a flood from clients that may not
         // query costs neither a copy nor a task per packet.
-        if !resolver.is_allowed(client) {
-            resolver.dropped_unread(client);
+        if resolver.drops_unread(client) {
             continue;
         }
         let query = query.to_vec();
@@ -185,8 +186,9 @@ async fn accept_tcp<F: Forwarder + 'static>(
 ) {
     // Checked per connection too, not just per query: a client that may not
     // query must not hold a connection.
-    let allowed = |client| resolver.is_allowed(client);
-    while let Some(admitted) = listen::accept(&listener, "tcp", allowed, &limits, &shutdown).await {
+    let allowed = resolver.allowed_clients().clone();
+    while let Some(admitted) = listen::accept(&listener, "tcp", &allowed, &limits, &shutdown).await
+    {
         let Admitted {
             stream,
             from,

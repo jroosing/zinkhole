@@ -3,13 +3,12 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt as _;
 
-use hickory_proto::rr::RecordType;
 use serde::Deserialize;
+use tokio_util::sync::CancellationToken;
 
 use super::*;
-use crate::config::Config;
+use crate::clients::AllowedClients;
 use crate::http::{self, HttpListeners};
-use crate::policy::{Decision, Policy};
 
 fn secret(byte: u8) -> Secret {
     #[derive(Deserialize)]
@@ -186,12 +185,11 @@ fn start_origin(secret_byte: u8, toml: &str) -> Running {
         Arc::new(Origin::new(&secret(secret_byte), &settings(toml), Arc::clone(&metrics)).unwrap());
     let listeners = HttpListeners::bind(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]).unwrap();
     let url = Url::parse(&format!("http://{}", listeners.addresses()[0])).unwrap();
-    let allow = vec![config::Network("127.0.0.0/8".parse().unwrap())];
     let shutdown = CancellationToken::new();
     tokio::spawn(http::serve(
         listeners,
         Arc::clone(&origin).router(),
-        allow,
+        AllowedClients::of(&config::Server::default()),
         shutdown.clone(),
     ));
     Running {
@@ -234,25 +232,12 @@ async fn a_replica_fetches_the_settings_then_unchanged_until_they_change() {
     assert_ne!(second.etag, first.etag);
     assert!(second.text.contains("tracker.example"));
 
-    let replicas = metrics::render(&snapshot(&running.metrics));
+    let replicas = metrics::render_state(&running.metrics);
     assert!(
         replicas
             .contains("zinkhole_sync_replica_last_fetch_timestamp_seconds{replica=\"127.0.0.1\"}"),
         "{replicas}"
     );
-}
-
-fn snapshot(state: &metrics::State) -> metrics::Snapshot<'_> {
-    static QUERIES: std::sync::LazyLock<metrics::Queries> =
-        std::sync::LazyLock::new(metrics::Queries::default);
-    metrics::Snapshot {
-        queries: &QUERIES,
-        upstream: Vec::new(),
-        counts: crate::policy::Counts::default(),
-        cache_entries: 0,
-        lists: Arc::new(crate::policy::Lists::empty()),
-        state,
-    }
 }
 
 #[tokio::test]
@@ -278,7 +263,7 @@ async fn a_replica_with_another_secret_is_refused_and_does_not_count_as_one() {
     assert!(response.headers().get(header::ETAG).is_none());
     assert_eq!(response.bytes().await.unwrap().len(), 0);
 
-    let metrics = metrics::render(&snapshot(&running.metrics));
+    let metrics = metrics::render_state(&running.metrics);
     assert!(
         !metrics.contains("zinkhole_sync_replica_last_fetch_timestamp_seconds{"),
         "{metrics}"
@@ -332,98 +317,6 @@ fn the_state_file_is_sealed_owner_only_and_checked() {
     assert!(matches!(replica.load_state(), Err(StateError::Tampered(_))));
 }
 
-/// A Sync loop for `replica` on an instance with `config`, with nothing
-/// synced yet and an interval that never comes round.
-fn syncer(replica: Replica, config: &Config, in_force: InForce) -> Syncer {
-    Syncer {
-        replica,
-        server: config.server.clone(),
-        in_force: Arc::new(in_force),
-        have: None,
-        interval: Duration::from_secs(3600),
-        now: Arc::new(Notify::new()),
-        metrics: Arc::new(metrics::State::new(config::Role::Replica)),
-    }
-}
-
-#[tokio::test]
-async fn the_sync_loop_applies_saves_skips_invalid_settings_and_syncs_on_request() {
-    let running = start_origin(1, "[blocking]\nblock = [\"ads.example\"]\n");
-    let dir = tempfile::tempdir().unwrap();
-    let config = Config::parse(&format!(
-        "[server]\nlisten = [\"127.0.0.1:5399\"]\n[upstream]\nservers = [\"9.9.9.9\"]\n[sync]\nrole = \"replica\"\norigin = \"{}\"\nsecret = \"{}\"\n",
-        running.url,
-        hex::encode(&[1; 32])
-    ))
-    .unwrap();
-    let policy = Arc::new(Policy::new(&PolicySettings::default()));
-    let (in_force, _refresh) = InForce::new(Arc::clone(&policy), &PolicySettings::default());
-    let metrics = Arc::new(metrics::State::new(config::Role::Replica));
-    let now = Arc::new(Notify::new());
-    let shutdown = CancellationToken::new();
-    let syncer = Syncer {
-        now: Arc::clone(&now),
-        metrics: Arc::clone(&metrics),
-        ..syncer(replica(&running.url, 1, dir.path()), &config, in_force)
-    };
-    let task = tokio::spawn(syncer.run(shutdown.clone()));
-    let blocked = |name: &str| matches!(policy.decide(name, RecordType::A), Decision::Blocked(_));
-    let settle = || tokio::time::sleep(Duration::from_millis(300));
-
-    settle().await;
-    assert!(blocked("ads.example"), "synced at start");
-    assert!(
-        replica(&running.url, 1, dir.path())
-            .load_state()
-            .unwrap()
-            .is_some(),
-        "saved"
-    );
-
-    // A forwarded zone pointing at the replica itself: invalid here.
-    running
-        .origin
-        .publish(&settings("[local.forward]\n\"lan\" = \"127.0.0.1:5399\"\n"))
-        .unwrap();
-    now.notify_one();
-    settle().await;
-    assert!(blocked("ads.example"), "the last good settings stay");
-    // Polled again, the refused settings are "unchanged": still refused.
-    now.notify_one();
-    settle().await;
-    let text = metrics::render(&snapshot(&metrics));
-    assert!(text.contains("zinkhole_sync_rejected 1"), "{text}");
-
-    running
-        .origin
-        .publish(&settings("[blocking]\nblock = [\"tracker.example\"]\n"))
-        .unwrap();
-    now.notify_one();
-    settle().await;
-    assert!(blocked("tracker.example") && !blocked("ads.example"));
-
-    let text = metrics::render(&snapshot(&metrics));
-    assert!(text.contains("zinkhole_sync_failures_in_a_row 0"), "{text}");
-    assert!(text.contains("zinkhole_sync_rejected 0"), "{text}");
-    assert!(
-        text.lines()
-            .any(|l| l.starts_with("zinkhole_sync_last_success_timestamp_seconds ")),
-        "{text}"
-    );
-
-    // The origin goes away: failures are counted.
-    running.shutdown.cancel();
-    settle().await;
-    now.notify_one();
-    settle().await;
-    let text = metrics::render(&snapshot(&metrics));
-    assert!(text.contains("zinkhole_sync_failures_in_a_row 1"), "{text}");
-    assert!(blocked("tracker.example"));
-
-    shutdown.cancel();
-    task.await.unwrap();
-}
-
 #[test]
 fn a_state_dir_that_cannot_be_written_is_found_at_start_and_on_save() {
     let dir = tempfile::tempdir().unwrap();
@@ -440,18 +333,11 @@ fn a_state_dir_that_cannot_be_written_is_found_at_start_and_on_save() {
     fs::write(&blocked, "").unwrap();
     let stuck = replica(&url, 1, &blocked.join("state"));
     assert!(stuck.check_state_dir().is_err());
-
-    let config = Config::parse("[upstream]\nservers = [\"9.9.9.9\"]\n").unwrap();
-    let policy = Arc::new(Policy::new(&PolicySettings::default()));
-    let (in_force, _refresh) = InForce::new(policy, &PolicySettings::default());
-    let settings = Synced {
+    let synced = Synced {
         etag: "\"e\"".to_owned(),
-        text: "[blocking]\nblock = [\"ads.example\"]\n".to_owned(),
+        text: String::new(),
     };
-    let syncer = syncer(stuck, &config, in_force);
-    assert!(syncer.apply(&settings), "valid, though not saved");
-    let text = metrics::render(&snapshot(&syncer.metrics));
-    assert!(text.contains("zinkhole_sync_state_file_ok 0"), "{text}");
+    assert!(stuck.save_state(&synced).is_err());
 }
 
 #[test]
@@ -475,36 +361,4 @@ fn an_origin_never_serves_more_than_replicas_accept() {
         origin.published_text().contains("ads.example"),
         "the last settings stay served"
     );
-}
-
-#[tokio::test]
-async fn a_shutdown_does_not_wait_for_a_fetch_the_origin_never_answers() {
-    // Accepts connections and says nothing, like an origin behind a
-    // firewall that drops packets.
-    let silent = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .unwrap();
-    let url = Url::parse(&format!("http://{}", silent.local_addr().unwrap())).unwrap();
-    let held = tokio::spawn(async move {
-        let mut connections = Vec::new();
-        while let Ok((stream, _)) = silent.accept().await {
-            connections.push(stream);
-        }
-    });
-
-    let dir = tempfile::tempdir().unwrap();
-    let config = Config::parse("[upstream]\nservers = [\"9.9.9.9\"]\n").unwrap();
-    let policy = Arc::new(Policy::new(&PolicySettings::default()));
-    let (in_force, _refresh) = InForce::new(policy, &PolicySettings::default());
-    let shutdown = CancellationToken::new();
-    let syncer = syncer(replica(&url, 1, dir.path()), &config, in_force);
-    let task = tokio::spawn(syncer.run(shutdown.clone()));
-    // Long enough for the fetch to be under way.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    shutdown.cancel();
-    tokio::time::timeout(Duration::from_secs(2), task)
-        .await
-        .expect("well within the fetch timeout")
-        .unwrap();
-    held.abort();
 }

@@ -8,15 +8,17 @@ use std::sync::Arc;
 
 use crate::config;
 use crate::domain_set::DomainSet;
-use crate::name;
+use crate::name::{DomainName, NameMap};
 use crate::rules::Matching;
+
+const LOCALHOST: &str = "localhost";
 
 /// The local records, ready for lookups.
 #[derive(Debug)]
 pub struct LocalZone {
-    exact: HashMap<Box<str>, Arc<[IpAddr]>>,
+    exact: NameMap<Arc<[IpAddr]>>,
     /// Keyed by the name after `*.`.
-    wildcards: HashMap<Box<str>, Arc<[IpAddr]>>,
+    wildcards: NameMap<Arc<[IpAddr]>>,
     /// Address → the first name configured for it.
     reverse: HashMap<IpAddr, Arc<str>>,
     private: DomainSet,
@@ -27,23 +29,20 @@ impl LocalZone {
     /// unless a record overrides it.
     #[must_use]
     pub fn new(records: &indexmap::IndexMap<config::RecordName, config::Addresses>) -> LocalZone {
-        let mut zone = LocalZone {
-            exact: HashMap::new(),
-            wildcards: HashMap::new(),
-            reverse: HashMap::new(),
-            private: DomainSet::new(),
-        };
-        for (name, addresses) in records {
+        let mut exact = NameMap::default();
+        let mut wildcards = NameMap::default();
+        let mut reverse = HashMap::new();
+        for (record, addresses) in records {
             let addresses: Arc<[IpAddr]> = addresses.0.as_slice().into();
-            if let Some(below) = name.as_str().strip_prefix("*.") {
-                zone.wildcards.insert(below.into(), addresses);
+            if record.wildcard {
+                wildcards.insert(record.name.clone(), addresses);
                 continue;
             }
-            let host: Arc<str> = name.as_str().into();
+            let host: Arc<str> = record.name.as_str().into();
             for ip in addresses.iter() {
-                zone.reverse.entry(*ip).or_insert_with(|| Arc::clone(&host));
+                reverse.entry(*ip).or_insert_with(|| Arc::clone(&host));
             }
-            zone.exact.insert(name.as_str().into(), addresses);
+            exact.insert(record.name.clone(), addresses);
         }
 
         let loopback: Arc<[IpAddr]> = [
@@ -51,46 +50,49 @@ impl LocalZone {
             IpAddr::V6(Ipv6Addr::LOCALHOST),
         ]
         .into();
-        zone.exact
-            .entry("localhost".into())
-            .or_insert_with(|| Arc::clone(&loopback));
-        zone.wildcards
-            .entry("localhost".into())
-            .or_insert_with(|| Arc::clone(&loopback));
-        let localhost: Arc<str> = "localhost".into();
+        if let Some(localhost) = DomainName::parse(LOCALHOST) {
+            for records in [&mut exact, &mut wildcards] {
+                if records.get(&localhost).is_none() {
+                    records.insert(localhost.clone(), Arc::clone(&loopback));
+                }
+            }
+        }
         for ip in loopback.iter() {
-            zone.reverse
-                .entry(*ip)
-                .or_insert_with(|| Arc::clone(&localhost));
+            reverse.entry(*ip).or_insert_with(|| LOCALHOST.into());
         }
 
-        for private_zone in private_zones() {
-            zone.private
-                .insert(&private_zone, Matching::DomainAndSubdomains);
+        let mut private = DomainSet::new();
+        for zone in private_zones().filter_map(|zone| DomainName::parse(&zone)) {
+            private.insert(zone, Matching::DomainAndSubdomains);
         }
-        zone
+        LocalZone {
+            exact,
+            wildcards,
+            reverse,
+            private,
+        }
     }
 
-    /// The addresses for `name` (normalized): an exact record, else the most
-    /// specific wildcard above it.
+    /// The addresses for `name`: an exact record, else the most specific
+    /// wildcard above it.
     #[must_use]
-    pub fn lookup(&self, name: &str) -> Option<Arc<[IpAddr]>> {
-        if let Some(addresses) = self.exact.get(name) {
-            return Some(Arc::clone(addresses));
-        }
-        name::parents(name).find_map(|parent| self.wildcards.get(parent).map(Arc::clone))
+    pub fn lookup(&self, name: &DomainName) -> Option<Arc<[IpAddr]>> {
+        self.exact
+            .get(name)
+            .or_else(|| self.wildcards.above(name).next())
+            .map(Arc::clone)
     }
 
     /// The hostname for a reverse lookup name like `10.1.168.192.in-addr.arpa`.
     #[must_use]
-    pub fn reverse_lookup(&self, name: &str) -> Option<Arc<str>> {
-        parse_reverse_name(name).and_then(|ip| self.reverse.get(&ip).map(Arc::clone))
+    pub fn reverse_lookup(&self, name: &DomainName) -> Option<Arc<str>> {
+        parse_reverse_name(name.as_str()).and_then(|ip| self.reverse.get(&ip).map(Arc::clone))
     }
 
     /// True for single-label names and names in private or special-use zones.
     #[must_use]
-    pub fn is_private(&self, name: &str) -> bool {
-        !name.is_empty() && (!name.contains('.') || self.private.matches(name))
+    pub fn is_private(&self, name: &DomainName) -> bool {
+        name.is_single_label() || self.private.matches(name)
     }
 }
 
@@ -136,8 +138,7 @@ fn private_zones() -> impl Iterator<Item = String> {
 
 /// The address of `4.3.2.1.in-addr.arpa` or of a complete 32-nibble
 /// `ip6.arpa` name.
-#[must_use]
-pub fn parse_reverse_name(name: &str) -> Option<IpAddr> {
+fn parse_reverse_name(name: &str) -> Option<IpAddr> {
     if let Some(octets) = name.strip_suffix(".in-addr.arpa") {
         let mut bytes = [0u8; 4];
         let mut labels = octets.split('.');
@@ -180,6 +181,7 @@ fn parse_octet(text: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::name::name;
 
     fn zone(toml: &str) -> LocalZone {
         let local: config::Local = toml::from_str(toml).unwrap();
@@ -201,49 +203,51 @@ mod tests {
 "#,
         );
         assert_eq!(
-            zone.lookup("nas.lan").unwrap().to_vec(),
+            zone.lookup(&name("nas.lan")).unwrap().to_vec(),
             ips(&["192.168.1.10", "fd00::10"])
         );
         assert_eq!(
-            zone.lookup("a.b.apps.lan").unwrap().to_vec(),
+            zone.lookup(&name("a.b.apps.lan")).unwrap().to_vec(),
             ips(&["192.168.1.20"])
         );
         assert_eq!(
-            zone.lookup("special.apps.lan").unwrap().to_vec(),
+            zone.lookup(&name("special.apps.lan")).unwrap().to_vec(),
             ips(&["192.168.1.40"])
         );
         assert_eq!(
-            zone.lookup("printer.lan").unwrap().to_vec(),
+            zone.lookup(&name("printer.lan")).unwrap().to_vec(),
             ips(&["192.168.1.30"])
         );
         // A wildcard does not match its own name.
         assert_eq!(
-            zone.lookup("apps.lan").unwrap().to_vec(),
+            zone.lookup(&name("apps.lan")).unwrap().to_vec(),
             ips(&["192.168.1.30"])
         );
-        assert!(zone.lookup("lan").is_none());
-        assert!(zone.lookup("example.com").is_none());
+        assert!(zone.lookup(&name("lan")).is_none());
+        assert!(zone.lookup(&name("example.com")).is_none());
     }
 
     #[test]
     fn localhost_is_built_in_but_can_be_overridden() {
         let default = zone("");
         assert_eq!(
-            default.lookup("localhost").unwrap().to_vec(),
+            default.lookup(&name("localhost")).unwrap().to_vec(),
             ips(&["127.0.0.1", "::1"])
         );
         assert_eq!(
-            default.lookup("a.localhost").unwrap().to_vec(),
+            default.lookup(&name("a.localhost")).unwrap().to_vec(),
             ips(&["127.0.0.1", "::1"])
         );
         assert_eq!(
-            default.reverse_lookup("1.0.0.127.in-addr.arpa").as_deref(),
+            default
+                .reverse_lookup(&name("1.0.0.127.in-addr.arpa"))
+                .as_deref(),
             Some("localhost")
         );
 
         let overridden = zone("[records]\n\"localhost\" = \"10.0.0.1\"\n");
         assert_eq!(
-            overridden.lookup("localhost").unwrap().to_vec(),
+            overridden.lookup(&name("localhost")).unwrap().to_vec(),
             ips(&["10.0.0.1"])
         );
     }
@@ -254,12 +258,16 @@ mod tests {
             "[records]\n\"nas.lan\" = [\"192.168.1.10\", \"fd00::10\"]\n\"media.lan\" = \"192.168.1.10\"\n",
         );
         assert_eq!(
-            zone.reverse_lookup("10.1.168.192.in-addr.arpa").as_deref(),
+            zone.reverse_lookup(&name("10.1.168.192.in-addr.arpa"))
+                .as_deref(),
             Some("nas.lan")
         );
         let v6 = "0.1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.d.f.ip6.arpa";
-        assert_eq!(zone.reverse_lookup(v6).as_deref(), Some("nas.lan"));
-        assert!(zone.reverse_lookup("11.1.168.192.in-addr.arpa").is_none());
+        assert_eq!(zone.reverse_lookup(&name(v6)).as_deref(), Some("nas.lan"));
+        assert!(
+            zone.reverse_lookup(&name("11.1.168.192.in-addr.arpa"))
+                .is_none()
+        );
     }
 
     #[test]
@@ -296,16 +304,16 @@ mod tests {
             "10.1.168.192.in-addr.arpa",
             "1.20.172.in-addr.arpa",
         ] {
-            assert!(zone.is_private(private), "{private}");
+            assert!(zone.is_private(&name(private)), "{private}");
         }
         for public in [
             "example.com",
             "1.32.172.in-addr.arpa",
             "8.8.8.8.in-addr.arpa",
             "plan.example",
-            "",
+            ".",
         ] {
-            assert!(!zone.is_private(public), "{public}");
+            assert!(!zone.is_private(&name(public)), "{public}");
         }
     }
 }

@@ -8,6 +8,7 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::config::Config;
+use crate::policy::Policy;
 use crate::resolver::Transport;
 use crate::serve;
 
@@ -23,7 +24,11 @@ fn start(allow_clients: &str) -> Running {
         "[server]\nallow_clients = [{allow_clients}]\n[upstream]\nservers = [\"127.0.0.1:9\"]\n[local.records]\n\"nas.lan\" = \"192.168.1.10\"\n"
     ))
     .unwrap();
-    let resolver = Arc::new(serve::resolver(&config, Upstream::new(&config.upstream)));
+    let resolver = Arc::new(serve::resolver(
+        &config,
+        Arc::new(Policy::new(&config.policy_settings())),
+        Upstream::new(&config.upstream),
+    ));
     let listeners = HttpListeners::bind(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]).unwrap();
     let address = listeners.addresses()[0];
     let router = metrics_router(MetricsSource {
@@ -34,7 +39,7 @@ fn start(allow_clients: &str) -> Running {
     let task = tokio::spawn(serve(
         listeners,
         router,
-        config.server.allow_clients.clone(),
+        AllowedClients::of(&config.server),
         shutdown.clone(),
     ));
     Running {

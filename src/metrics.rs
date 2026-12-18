@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::Role;
-use crate::policy::{Counts, ListKind, Lists};
+use crate::lists::{self, Lists, LoadedSource};
+use crate::policy::Counts;
 use crate::resolver::Outcome;
 
 /// Queries answered since start, per Outcome.
@@ -299,6 +300,20 @@ pub fn render(snapshot: &Snapshot<'_>) -> String {
     out.text
 }
 
+/// The exposition of an instance that did nothing but what `state` says, for
+/// tests.
+#[cfg(test)]
+pub(crate) fn render_state(state: &State) -> String {
+    render(&Snapshot {
+        queries: &Queries::default(),
+        upstream: Vec::new(),
+        counts: Counts::default(),
+        cache_entries: 0,
+        lists: Arc::new(Lists::empty()),
+        state,
+    })
+}
+
 fn render_upstream(out: &mut Exposition, servers: &[ServerMetrics]) {
     const ANSWER: &str = "zinkhole_upstream_answer_duration_seconds";
     out.family(
@@ -358,30 +373,23 @@ fn render_upstream(out: &mut Exposition, servers: &[ServerMetrics]) {
     }
 }
 
-fn render_lists(out: &mut Exposition, lists: &Lists, state: &State) {
+fn render_lists(out: &mut Exposition, in_force: &Lists, state: &State) {
     out.family(
         "zinkhole_list_loaded",
         "gauge",
         "1 if the source loaded completely for the lists in force; index is its place among the blocklists or allowlists.",
     );
-    let (mut blocklists, mut allowlists) = (0_usize, 0_usize);
-    for (source, kind, loaded) in lists.results() {
+    for LoadedSource { place, loaded } in in_force.sources() {
         // Sources can look alike once their query is hidden: the place
         // keeps the series apart.
-        let place = match kind {
-            ListKind::Block => &mut blocklists,
-            ListKind::Allow => &mut allowlists,
-        };
-        let index = place.to_string();
-        *place += 1;
         out.sample(
             "zinkhole_list_loaded",
             &[
-                ("kind", kind.as_str()),
-                ("index", &index),
-                ("source", &crate::lists::shown(source)),
+                ("kind", place.kind.as_str()),
+                ("index", &place.index.to_string()),
+                ("source", &lists::shown(&place.source)),
             ],
-            u8::from(loaded),
+            u8::from(*loaded),
         );
     }
     let times = [

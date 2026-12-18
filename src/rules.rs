@@ -16,7 +16,9 @@
 use std::net::IpAddr;
 use std::str::FromStr;
 
-use crate::name;
+use serde::{Deserialize, Serialize};
+
+use crate::name::DomainName;
 
 /// Longest line considered; longer lines are skipped.
 pub const MAX_LINE_LEN: usize = 4096;
@@ -33,8 +35,7 @@ pub enum Matching {
 /// One block or allow entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
-    /// Normalized (see [`name::normalize`]).
-    pub name: String,
+    pub name: DomainName,
     pub matching: Matching,
     /// An Adblock exception (`@@||example.com^`): allows instead of blocking.
     pub exception: bool,
@@ -49,7 +50,7 @@ pub struct Parsed {
 }
 
 impl Parsed {
-    fn rule(name: String, matching: Matching, exception: bool) -> Parsed {
+    fn rule(name: DomainName, matching: Matching, exception: bool) -> Parsed {
         Parsed {
             rules: vec![Rule {
                 name,
@@ -146,7 +147,7 @@ fn parse_adblock(body: &str, exception: bool) -> Parsed {
         Some(rest) => (rest, Matching::SubdomainsOnly),
         None => (domain, Matching::DomainAndSubdomains),
     };
-    name::normalize(domain)
+    DomainName::parse(domain)
         .map_or_else(Parsed::skip, |name| Parsed::rule(name, matching, exception))
 }
 
@@ -176,7 +177,7 @@ fn parse_dnsmasq(line: &str) -> Parsed {
         .split('/')
         .filter(|d| !d.is_empty())
         .fold(Parsed::default(), |mut parsed, domain| {
-            match name::normalize(domain) {
+            match DomainName::parse(domain) {
                 Some(name) => parsed.rules.push(Rule {
                     name,
                     matching: Matching::DomainAndSubdomains,
@@ -203,10 +204,11 @@ fn leads_nowhere(address: IpAddr) -> bool {
 /// A name from a hosts file line. Hosts files also map local names
 /// (`127.0.0.1 localhost`): single-label names, address-like names and the
 /// usual local aliases are never blocked.
-fn hosts_entry(host: &str) -> Option<String> {
-    let name = name::normalize(host)?;
-    let local_alias =
-        !name.contains('.') || IpAddr::from_str(&name).is_ok() || name == "localhost.localdomain";
+fn hosts_entry(host: &str) -> Option<DomainName> {
+    let name = DomainName::parse(host)?;
+    let local_alias = name.is_single_label()
+        || IpAddr::from_str(name.as_str()).is_ok()
+        || name.as_str() == "localhost.localdomain";
     (!local_alias).then_some(name)
 }
 
@@ -216,7 +218,44 @@ fn parse_domain(token: &str) -> Parsed {
         Some(rest) => (rest, Matching::SubdomainsOnly),
         None => (token, Matching::DomainAndSubdomains),
     };
-    name::normalize(domain).map_or_else(Parsed::skip, |name| Parsed::rule(name, matching, false))
+    DomainName::parse(domain).map_or_else(Parsed::skip, |name| Parsed::rule(name, matching, false))
+}
+
+/// An inline rule, as written in the config: a line in any list syntax that
+/// holds rules and nothing else.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct InlineRule {
+    line: String,
+    rules: Vec<Rule>,
+}
+
+impl InlineRule {
+    /// The rules on the line: a hosts or dnsmasq line can hold several.
+    #[must_use]
+    pub fn rules(&self) -> &[Rule] {
+        &self.rules
+    }
+}
+
+impl TryFrom<String> for InlineRule {
+    type Error = String;
+
+    fn try_from(line: String) -> Result<Self, Self::Error> {
+        let Parsed { rules, skipped } = parse_line(&line);
+        if rules.is_empty() || skipped > 0 {
+            return Err(format!(
+                "'{line}' is not a rule (a domain, *.domain, ||domain^ or a hosts or dnsmasq line)"
+            ));
+        }
+        Ok(InlineRule { line, rules })
+    }
+}
+
+impl From<InlineRule> for String {
+    fn from(rule: InlineRule) -> String {
+        rule.line
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -436,7 +475,7 @@ mod tests {
         // chunk boundary falls in the middle of it.
         let mut parser = ListParser::new(u64::MAX);
         let mut found = Vec::new();
-        let mut sink = |rule: Rule| found.push(rule.name);
+        let mut sink = |rule: Rule| found.push(rule.name.to_string());
         for chunk in text.as_bytes().chunks(7) {
             parser.feed(chunk, &mut sink).unwrap();
         }
@@ -471,8 +510,8 @@ mod tests {
         #[test]
         fn any_line_yields_only_normalized_names(line in "\\PC{0,200}") {
             for rule in parse_line(&line).rules {
-                let normalized = name::normalize(&rule.name);
-                proptest::prop_assert_eq!(normalized.as_deref(), Some(rule.name.as_str()));
+                let again = DomainName::parse(rule.name.as_str());
+                proptest::prop_assert_eq!(again, Some(rule.name));
             }
         }
 
@@ -509,8 +548,8 @@ mod tests {
         for input in inputs {
             for rule in parse_line(input).rules {
                 assert_eq!(
-                    name::normalize(&rule.name).as_deref(),
-                    Some(rule.name.as_str()),
+                    DomainName::parse(rule.name.as_str()),
+                    Some(rule.name),
                     "{input}"
                 );
             }

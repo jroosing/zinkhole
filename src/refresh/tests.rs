@@ -38,7 +38,7 @@ fn a_hung_load_is_left_alone_and_canceled_after_eleven_minutes() {
     s.started(t.at(100));
     assert_eq!(s.next(t.at(101), H), Action::Idle);
     assert_eq!(s.next(t.at(100 + 660), H), Action::Idle);
-    assert_eq!(s.next(t.at(100 + 661), H), Action::Cancel);
+    assert_eq!(s.next(t.at(100 + 661), H), Action::Cancel(Canceled::Hung));
     // The canceled load counts as incomplete.
     s.finished(t.at(701), false, H);
     assert_eq!(s.next(t.at(701 + 59), H), Action::Idle);
@@ -159,7 +159,7 @@ fn changed_sources_cancel_the_running_load_without_counting_a_failure() {
     let mut s = Schedule::default();
     s.started(t.at(0));
     s.sources_changed();
-    assert_eq!(s.next(t.at(5), H), Action::Cancel);
+    assert_eq!(s.next(t.at(5), H), Action::Cancel(Canceled::Outdated));
     assert_eq!(s.finished(t.at(5), false, H), None);
     assert_eq!(s.next(t.at(5), H), Action::Start);
     // The canceled load did not count: the next failure waits 60 s, not 120.
@@ -221,7 +221,10 @@ fn start(lists: &[&std::path::Path], refresh_hours: u32) -> Running {
 }
 
 fn blocks(policy: &Policy, name: &str) -> bool {
-    matches!(policy.decide(name, RecordType::A), Decision::Blocked(_))
+    matches!(
+        policy.decide(&crate::name::name(name), RecordType::A),
+        Decision::Blocked(_)
+    )
 }
 
 /// Lets the runner work: real file reads, on paused time.
@@ -275,6 +278,32 @@ async fn a_missing_list_is_retried_and_changed_sources_load_at_once() {
     let mut changed = running.settings.borrow().clone();
     changed.sources.blocklists = vec![Source::File(other)];
     running.settings.send(changed).unwrap();
+    settle().await;
+    assert!(blocks(&running.policy, "tracker.example"));
+    assert!(!blocks(&running.policy, "ads.example"));
+
+    running.shutdown.cancel();
+    running.task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_a_source_gone_for_good_a_failed_refresh_keeps_the_lists_that_loaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ads, gone) = (dir.path().join("ads.txt"), dir.path().join("gone.txt"));
+    std::fs::write(&ads, "ads.example\n").unwrap();
+    let running = start(&[&ads, &gone], 24);
+    settle().await;
+    assert!(blocks(&running.policy, "ads.example"));
+
+    // At the retry a minute later, nothing loads.
+    std::fs::remove_file(&ads).unwrap();
+    tokio::time::sleep(secs(61)).await;
+    settle().await;
+    assert!(blocks(&running.policy, "ads.example"), "kept");
+
+    // At the one after that it does again, and its new rules apply.
+    std::fs::write(&ads, "tracker.example\n").unwrap();
+    tokio::time::sleep(secs(121)).await;
     settle().await;
     assert!(blocks(&running.policy, "tracker.example"));
     assert!(!blocks(&running.policy, "ads.example"));

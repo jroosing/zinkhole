@@ -1,5 +1,5 @@
 //! The upstream servers: DNS over HTTPS, DNS over QUIC and plain DNS, with
-//! failover, as the [`Forwarder`] behind the Resolver.
+//! failover, as the [`Forwarder`] behind the [`crate::lookups`].
 //!
 //! - Plain DNS: a fresh socket with a random source port per exchange, and only
 //!   an answer from the server's address with the query's ID and question is
@@ -40,8 +40,8 @@ use hickory_proto::rr::RecordType;
 use rustls::ClientConfig;
 
 use crate::config::{self, UpstreamServer};
+use crate::lookups::{ForwardError, Forwarder, Target};
 use crate::metrics::{Histogram, ServerMetrics};
-use crate::resolver::{ForwardError, Forwarder, Target};
 
 /// After a failover, the first server is tried again this often.
 const RETRY_FIRST_EVERY: Duration = Duration::from_secs(60);
@@ -67,7 +67,7 @@ struct Counters {
     answer_times: Histogram,
 }
 
-/// The upstream servers, as the Resolver's [`Forwarder`].
+/// The upstream servers, as a [`Forwarder`].
 pub struct Upstream {
     failover: Arc<Failover>,
     /// With `upstream.dnssec = "validate"`: checks answers from the

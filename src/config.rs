@@ -16,7 +16,8 @@ use serde::Deserialize;
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use url::Url;
 
-use crate::name;
+use crate::name::DomainName;
+use crate::rules::InlineRule;
 
 /// Where `serve` and `check` look unless told otherwise.
 pub const DEFAULT_PATH: &str = "/etc/zinkhole/config.toml";
@@ -155,12 +156,7 @@ impl Config {
                 ));
             }
         }
-        if let Some(local) = &self.local {
-            self.server.check_forwards(local)?;
-        }
-        if let Some(blocking) = &self.blocking {
-            blocking.validate()?;
-        }
+        self.server.check_settings(&self.policy_settings())?;
         if self.cache.min_ttl > self.cache.max_ttl {
             return Err(invalid(
                 "cache.min_ttl",
@@ -232,17 +228,6 @@ pub struct PolicySettings {
     pub local: Local,
 }
 
-impl PolicySettings {
-    /// The checks that need nothing but the settings themselves. Whether
-    /// they fit an instance is for its [`Server`] to say.
-    ///
-    /// # Errors
-    /// When the settings contradict themselves or hold an invalid rule.
-    pub fn validate(&self) -> Result<(), Error> {
-        self.blocking.validate()
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Sections
 
@@ -265,13 +250,23 @@ impl Server {
     /// instance (such as a forwarded zone pointing at it).
     pub fn synced_settings(&self, text: &str) -> Result<PolicySettings, Error> {
         let settings: PolicySettings = toml::from_str(text)?;
-        self.check_forwards(&settings.local)?;
-        settings.validate()?;
+        self.check_settings(&settings)?;
         Ok(settings)
     }
 
-    /// No forwarded zone of `local` may send its queries to this server.
-    fn check_forwards(&self, local: &Local) -> Result<(), Error> {
+    /// What parsing `settings` cannot tell, wherever they come from: no
+    /// source is listed twice, and no forwarded zone sends its queries to
+    /// this server.
+    fn check_settings(&self, settings: &PolicySettings) -> Result<(), Error> {
+        let PolicySettings { blocking, local } = settings;
+        for (key, sources) in [
+            ("blocking.lists", &blocking.lists),
+            ("blocking.allowlists", &blocking.allowlists),
+        ] {
+            if let Some(i) = first_repeat(sources) {
+                return Err(invalid(format!("{key}[{i}]"), "is listed twice"));
+            }
+        }
         for (zone, server) in &local.forward {
             if self.is_this_server(server.0) {
                 return Err(invalid(
@@ -510,8 +505,8 @@ pub struct Blocking {
     pub lists: Vec<Source>,
     pub allowlists: Vec<Source>,
     /// Inline rules, in any list syntax.
-    pub block: Vec<String>,
-    pub allow: Vec<String>,
+    pub block: Vec<InlineRule>,
+    pub allow: Vec<InlineRule>,
 }
 
 impl Default for Blocking {
@@ -525,37 +520,6 @@ impl Default for Blocking {
             block: Vec::new(),
             allow: Vec::new(),
         }
-    }
-}
-
-impl Blocking {
-    /// No source listed twice, and every inline rule a rule.
-    fn validate(&self) -> Result<(), Error> {
-        for (key, sources) in [
-            ("blocking.lists", &self.lists),
-            ("blocking.allowlists", &self.allowlists),
-        ] {
-            if let Some(i) = first_repeat(sources) {
-                return Err(invalid(format!("{key}[{i}]"), "is listed twice"));
-            }
-        }
-        for (key, rules) in [
-            ("blocking.block", &self.block),
-            ("blocking.allow", &self.allow),
-        ] {
-            for (i, rule) in rules.iter().enumerate() {
-                let parsed = crate::rules::parse_line(rule);
-                if parsed.rules.is_empty() || parsed.skipped > 0 {
-                    return Err(invalid(
-                        format!("{key}[{i}]"),
-                        format!(
-                            "'{rule}' is not a rule (a domain, *.domain, ||domain^ or a hosts or dnsmasq line)"
-                        ),
-                    ));
-                }
-            }
-        }
-        Ok(())
     }
 }
 
@@ -696,7 +660,7 @@ impl fmt::Display for Role {
 }
 
 /// Where the Policy settings come from (ADR-0001).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "role", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Sync {
     /// Serves its Policy settings to replicas.
@@ -852,82 +816,69 @@ impl<'de> Deserialize<'de> for Addresses {
     }
 }
 
-/// A name in the config, as its own type: lowercase, without a trailing
-/// dot, and valid by `$rule`. `$noun` is what the error calls it; with
-/// `wildcard`, `*.name` stands for every name below `name`.
-macro_rules! config_name {
-    ($(#[$doc:meta])* $type:ident, $noun:literal, wildcard: $wildcard:literal, rule: $rule:path) => {
-        $(#[$doc])*
-        #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
-        #[serde(into = "String")]
-        pub struct $type(String);
-
-        impl $type {
-            #[must_use]
-            pub fn as_str(&self) -> &str {
-                &self.0
-            }
-        }
-
-        impl FromStr for $type {
-            type Err = String;
-
-            fn from_str(text: &str) -> Result<Self, Self::Err> {
-                checked_name(text, $noun, $wildcard, $rule).map($type)
-            }
-        }
-
-        impl fmt::Display for $type {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str(&self.0)
-            }
-        }
-
-        impl From<$type> for String {
-            fn from(name: $type) -> String {
-                name.0
-            }
-        }
-    };
+/// A local record's name: a hostname, or `*.name` for every name below
+/// `name`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(into = "String")]
+pub struct RecordName {
+    /// Without the `*.`.
+    pub name: DomainName,
+    pub wildcard: bool,
 }
 
-config_name!(
-    /// A local record's name, a hostname: lowercase, without a trailing
-    /// dot, optionally `*.name` for every name below `name`.
-    RecordName,
-    "hostname",
-    wildcard: true,
-    rule: name::check_hostname
-);
+impl FromStr for RecordName {
+    type Err = String;
 
-config_name!(
-    /// A forwarded zone's name, such as `lan`, `1.168.192.in-addr.arpa` or
-    /// `_msdcs.corp.lan`: a zone is any name, not only a hostname.
-    ZoneName,
-    "zone",
-    wildcard: false,
-    rule: name::check
-);
-
-/// `text` lowercased and without its trailing dot, if `rule` finds it
-/// valid, after `*.` if a `wildcard` may stand there.
-fn checked_name(
-    text: &str,
-    noun: &str,
-    wildcard: bool,
-    rule: fn(&str) -> Result<(), String>,
-) -> Result<String, String> {
-    let name = name::lowercase(text);
-    if name.is_empty() {
-        return Err("a name must not be empty".to_owned());
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let (name, wildcard) = match text.strip_prefix("*.") {
+            Some(name) => (name, true),
+            None => (text, false),
+        };
+        let name = DomainName::hostname(name)
+            .map_err(|why| format!("'{text}' is not a valid hostname: {why}"))?;
+        Ok(RecordName { name, wildcard })
     }
-    let checked = if wildcard {
-        name.strip_prefix("*.").unwrap_or(&name)
-    } else {
-        &name
-    };
-    rule(checked).map_err(|why| format!("'{text}' is not a valid {noun}: {why}"))?;
-    Ok(name)
+}
+
+impl fmt::Display for RecordName {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let wildcard = if self.wildcard { "*." } else { "" };
+        write!(f, "{wildcard}{}", self.name)
+    }
+}
+
+impl From<RecordName> for String {
+    fn from(name: RecordName) -> String {
+        name.to_string()
+    }
+}
+
+/// A forwarded zone's name, such as `lan`, `1.168.192.in-addr.arpa` or
+/// `_msdcs.corp.lan`: a zone is any name, not only a hostname.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(into = "String")]
+pub struct ZoneName(pub DomainName);
+
+impl FromStr for ZoneName {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        DomainName::zone(text)
+            .map(ZoneName)
+            .map_err(|why| format!("'{text}' is not a valid zone: {why}"))
+    }
+}
+
+impl fmt::Display for ZoneName {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl From<ZoneName> for String {
+    fn from(name: ZoneName) -> String {
+        name.to_string()
+    }
 }
 
 /// A sync origin's URL: `http(s)://host:port`, and nothing more. The URL is
@@ -972,11 +923,12 @@ impl Secret {
     pub fn expose(&self) -> &[u8; Secret::LEN] {
         self.0.expose_secret()
     }
+}
 
-    /// True if both are the same secret; in constant time, so the
-    /// comparison says nothing about where they differ.
-    #[must_use]
-    pub fn same_as(&self, other: &Secret) -> bool {
+/// In constant time, so the comparison says nothing about where two secrets
+/// differ.
+impl PartialEq for Secret {
+    fn eq(&self, other: &Secret) -> bool {
         self.expose()
             .iter()
             .zip(other.expose())
@@ -984,6 +936,8 @@ impl Secret {
             == 0
     }
 }
+
+impl Eq for Secret {}
 
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -1207,6 +1161,15 @@ servers = [
             .expect_err("rejected")
             .to_string();
         assert!(error.contains("line 5"), "{error}");
+        let error = Config::parse(&format!(
+            "{UPSTREAM}[blocking]\nblock = [\n  \"ok.example\",\n  \"not a domain\",\n]\n"
+        ))
+        .expect_err("rejected")
+        .to_string();
+        assert!(
+            error.contains("line 4") && error.contains("'not a domain'"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1227,7 +1190,7 @@ servers = [
             "{UPSTREAM}[local.records]\n\"NAS.lan.\" = \"192.168.1.10\"\n\"*.apps.lan\" = [\"192.168.1.11\", \"fd00::11\"]\n"
         ));
         let local = config.local.expect("local");
-        let names: Vec<&str> = local.records.keys().map(RecordName::as_str).collect();
+        let names: Vec<String> = local.records.keys().map(ToString::to_string).collect();
         assert_eq!(names, ["nas.lan", "*.apps.lan"], "in file order");
         assert_eq!(local.records.values().map(|a| a.0.len()).sum::<usize>(), 3);
     }
@@ -1314,11 +1277,11 @@ servers = [
         );
         expect_error(
             &format!("{UPSTREAM}[blocking]\nblock = [\"ok.example\", \"not a domain\"]\n"),
-            "blocking.block[1]",
+            "'not a domain' is not a rule",
         );
         expect_error(
             &format!("{UPSTREAM}[blocking]\nallow = [\"||x.example^$third-party\"]\n"),
-            "blocking.allow[0]",
+            "'||x.example^$third-party' is not a rule",
         );
         parse(&format!(
             "{UPSTREAM}[blocking]\nblock = [\"*.tracking.example\", \"||ads.example^\"]\n"
@@ -1329,7 +1292,7 @@ servers = [
         ));
         expect_error(
             &format!("{UPSTREAM}[blocking]\nblock = [\"93.184.216.34 www.example\"]\n"),
-            "blocking.block[0]",
+            "'93.184.216.34 www.example' is not a rule",
         );
     }
 
@@ -1464,13 +1427,49 @@ servers = [
     }
 
     #[test]
+    fn synced_settings_are_checked_like_the_files_own() {
+        let server = parse(UPSTREAM).server;
+        for (text, fragment) in [
+            ("[blocking]\nblock = [\"not a domain\"]\n", "is not a rule"),
+            (
+                "[blocking]\nlists = [\"/a.txt\", \"/a.txt\"]\n",
+                "blocking.lists[1]: is listed twice",
+            ),
+            (
+                "[local.forward]\n\"lan\" = \"127.0.0.1\"\n",
+                "this server itself",
+            ),
+            (
+                "[local.records]\n\"_nas.lan\" = \"10.0.0.1\"\n",
+                "not a valid hostname",
+            ),
+            ("[server]\n", "unknown field `server`"),
+        ] {
+            let synced = server
+                .synced_settings(text)
+                .expect_err("rejected")
+                .to_string();
+            assert!(
+                synced.contains(fragment),
+                "expected '{fragment}' in:\n{synced}"
+            );
+            if !text.starts_with("[server]") {
+                expect_error(&format!("{UPSTREAM}{text}"), fragment);
+            }
+        }
+    }
+
+    #[test]
     fn policy_settings_round_trip_through_toml() {
         let config = parse(&format!(
-            "{UPSTREAM}[blocking]\nblock = [\"ads.example\"]\nlists = [\"https://example.com/l.txt\"]\n[local.records]\n\"nas.lan\" = \"10.0.0.10\"\n"
+            "{UPSTREAM}[blocking]\nblock = [\"ads.example\", \"||T.example^\"]\nlists = [\"https://example.com/l.txt\"]\n[local.records]\n\"nas.lan\" = \"10.0.0.10\"\n\"*.apps.lan\" = \"10.0.0.11\"\n[local.forward]\n\"corp.lan\" = \"10.0.0.1\"\n"
         ));
         let settings = config.policy_settings();
         let text = toml::to_string(&settings).expect("serialize");
         let back: PolicySettings = toml::from_str(&text).expect("deserialize");
         assert_eq!(back, settings);
+        for written in ["||T.example^", "*.apps.lan", "corp.lan"] {
+            assert!(text.contains(written), "{text}");
+        }
     }
 }

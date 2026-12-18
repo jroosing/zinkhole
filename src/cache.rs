@@ -40,9 +40,10 @@ pub struct Key {
 }
 
 impl Key {
-    /// The key of `query`'s question, if it has one.
+    /// The key of `query`'s question, if it has one, for an answer from the
+    /// forwarded zone's server `zone`, or from the upstream servers.
     #[must_use]
-    pub fn of(query: &Message) -> Option<Key> {
+    pub fn of(query: &Message, zone: Option<SocketAddr>) -> Option<Key> {
         let question = query.queries.first()?;
         Some(Key {
             name: LowerName::new(question.name()),
@@ -53,17 +54,8 @@ impl Key {
                 .as_ref()
                 .is_some_and(|edns| edns.flags().dnssec_ok),
             checking_disabled: query.metadata.checking_disabled,
-            zone: None,
+            zone,
         })
-    }
-
-    /// The same key for an answer from the forwarded zone's `server`.
-    #[must_use]
-    pub fn via_zone(self, server: SocketAddr) -> Key {
-        Key {
-            zone: Some(server),
-            ..self
-        }
     }
 }
 
@@ -304,7 +296,7 @@ mod tests {
     fn a_hit_lowers_the_ttls_by_the_age_and_expires() {
         let cache = new_cache(0);
         let query = query("example.com.");
-        let key = Key::of(&query).unwrap();
+        let key = Key::of(&query, None).unwrap();
         let now = Instant::now();
         cache.store(key.clone(), &upstream_answer(&query, 100), now);
 
@@ -319,16 +311,24 @@ mod tests {
         let cache = new_cache(0);
         let now = Instant::now();
         let lower = query("example.com.");
-        cache.store(Key::of(&lower).unwrap(), &upstream_answer(&lower, 100), now);
+        cache.store(
+            Key::of(&lower, None).unwrap(),
+            &upstream_answer(&lower, 100),
+            now,
+        );
         assert!(
             cache
-                .lookup(&Key::of(&query("EXAMPLE.com.")).unwrap(), now)
+                .lookup(&Key::of(&query("EXAMPLE.com."), None).unwrap(), now)
                 .is_some()
         );
 
         let mut with_do = query("example.com.");
         with_do.edns = Some(answer::fresh_edns(true));
-        assert!(cache.lookup(&Key::of(&with_do).unwrap(), now).is_none());
+        assert!(
+            cache
+                .lookup(&Key::of(&with_do, None).unwrap(), now)
+                .is_none()
+        );
     }
 
     #[test]
@@ -342,37 +342,49 @@ mod tests {
         let now = Instant::now();
 
         let low = query("low.example.");
-        cache.store(Key::of(&low).unwrap(), &upstream_answer(&low, 5), now);
+        cache.store(Key::of(&low, None).unwrap(), &upstream_answer(&low, 5), now);
         assert_eq!(
-            cache.lookup(&Key::of(&low).unwrap(), now).unwrap().answers[0].ttl,
+            cache
+                .lookup(&Key::of(&low, None).unwrap(), now)
+                .unwrap()
+                .answers[0]
+                .ttl,
             60
         );
         let high = query("high.example.");
         cache.store(
-            Key::of(&high).unwrap(),
+            Key::of(&high, None).unwrap(),
             &upstream_answer(&high, 86_400),
             now,
         );
         assert_eq!(
-            cache.lookup(&Key::of(&high).unwrap(), now).unwrap().answers[0].ttl,
+            cache
+                .lookup(&Key::of(&high, None).unwrap(), now)
+                .unwrap()
+                .answers[0]
+                .ttl,
             120
         );
 
         let unclamped = new_cache(0);
         let zero = query("zero.example.");
-        unclamped.store(Key::of(&zero).unwrap(), &upstream_answer(&zero, 0), now);
+        unclamped.store(
+            Key::of(&zero, None).unwrap(),
+            &upstream_answer(&zero, 0),
+            now,
+        );
         let failed = query("failed.example.");
         unclamped.store(
-            Key::of(&failed).unwrap(),
+            Key::of(&failed, None).unwrap(),
             &answer::response(&failed, ResponseCode::ServFail),
             now,
         );
         let mut cut = upstream_answer(&query("cut.example."), 100);
         cut.metadata.truncation = true;
-        unclamped.store(Key::of(&query("cut.example.")).unwrap(), &cut, now);
+        unclamped.store(Key::of(&query("cut.example."), None).unwrap(), &cut, now);
         let empty = query("empty.example.");
         unclamped.store(
-            Key::of(&empty).unwrap(),
+            Key::of(&empty, None).unwrap(),
             &answer::response(&empty, ResponseCode::NoError),
             now,
         );
@@ -383,7 +395,7 @@ mod tests {
     fn a_negative_answer_lives_as_long_as_its_soa_minimum() {
         let cache = new_cache(0);
         let query = query("nothing.example.");
-        let key = Key::of(&query).unwrap();
+        let key = Key::of(&query, None).unwrap();
         let now = Instant::now();
         let mut negative = answer::negative(&query, ResponseCode::NXDomain, 300);
         if let RData::SOA(soa) = &mut negative.authorities[0].data {
@@ -398,7 +410,7 @@ mod tests {
     fn an_expired_answer_is_served_stale_with_ttl_30_within_the_window() {
         let cache = new_cache(1);
         let query = query("example.com.");
-        let key = Key::of(&query).unwrap();
+        let key = Key::of(&query, None).unwrap();
         let now = Instant::now();
         cache.store(key.clone(), &upstream_answer(&query, 10), now);
 
@@ -422,7 +434,7 @@ mod tests {
     #[test]
     fn an_entry_weighs_what_it_takes_in_memory_not_its_encoded_size() {
         let query = query("example.com.");
-        let key = Key::of(&query).unwrap();
+        let key = Key::of(&query, None).unwrap();
         let mut one = upstream_answer(&query, 100);
         one.queries.clear();
         let mut two = one.clone();
@@ -442,7 +454,11 @@ mod tests {
         let now = Instant::now();
         for i in 0..5000 {
             let query = query(&format!("host{i}.example.com."));
-            cache.store(Key::of(&query).unwrap(), &upstream_answer(&query, 100), now);
+            cache.store(
+                Key::of(&query, None).unwrap(),
+                &upstream_answer(&query, 100),
+                now,
+            );
         }
         let kept = usize::try_from(cache.entry_count()).unwrap();
         assert!(kept > 0);
@@ -457,7 +473,7 @@ mod tests {
     fn an_answer_stored_again_is_kept_as_long_as_a_new_one() {
         let cache = new_cache(0);
         let query = query("example.com.");
-        let key = Key::of(&query).unwrap();
+        let key = Key::of(&query, None).unwrap();
         let wait = |millis| std::thread::sleep(Duration::from_millis(millis));
 
         // The entries' removal runs on the real clock: stored again three
@@ -482,7 +498,7 @@ mod tests {
             serve_stale_hours: 24,
         });
         let query = query("example.com.");
-        let key = Key::of(&query).unwrap();
+        let key = Key::of(&query, None).unwrap();
         cache.store(key.clone(), &upstream_answer(&query, 100), Instant::now());
         assert!(cache.lookup(&key, Instant::now()).is_none());
     }

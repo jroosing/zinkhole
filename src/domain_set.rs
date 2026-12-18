@@ -1,12 +1,6 @@
 //! A set of domain names, each matching itself, the names below it, or both.
-//! A lookup costs at most one hash lookup per label of the name asked for.
-//!
-//! The standard `HashMap` hashes with a key chosen at random per process, so
-//! a list cannot be crafted to make lookups slow.
 
-use std::collections::HashMap;
-
-use crate::name;
+use crate::name::{DomainName, NameMap};
 use crate::rules::Matching;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -19,7 +13,7 @@ struct Flags {
 
 #[derive(Debug, Clone, Default)]
 pub struct DomainSet {
-    names: HashMap<Box<str>, Flags>,
+    names: NameMap<Flags>,
 }
 
 impl DomainSet {
@@ -28,9 +22,9 @@ impl DomainSet {
         DomainSet::default()
     }
 
-    /// Adds `name` (normalized). Adding a name again widens what it matches.
-    pub fn insert(&mut self, name: &str, matching: Matching) {
-        let flags = self.names.entry(name.into()).or_default();
+    /// Adds `name`. Adding a name again widens what it matches.
+    pub fn insert(&mut self, name: DomainName, matching: Matching) {
+        let flags = self.names.or_default(name);
         match matching {
             Matching::DomainAndSubdomains => {
                 flags.exact = true;
@@ -40,15 +34,12 @@ impl DomainSet {
         }
     }
 
-    /// True if `name` (normalized) is in the set, or below a name that
-    /// matches its subdomains.
+    /// True if `name` is in the set, or below a name that matches its
+    /// subdomains.
     #[must_use]
-    pub fn matches(&self, name: &str) -> bool {
-        if self.names.get(name).is_some_and(|flags| flags.exact) {
-            return true;
-        }
-        name::parents(name)
-            .any(|parent| self.names.get(parent).is_some_and(|flags| flags.subdomains))
+    pub fn matches(&self, name: &DomainName) -> bool {
+        self.names.get(name).is_some_and(|flags| flags.exact)
+            || self.names.above(name).any(|flags| flags.subdomains)
     }
 
     #[must_use]
@@ -70,24 +61,25 @@ impl DomainSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::name::name;
 
     #[test]
     fn exact_and_subdomain_matching() {
         let mut set = DomainSet::new();
-        set.insert("ads.example.com", Matching::DomainAndSubdomains);
-        set.insert("tracker.net", Matching::SubdomainsOnly);
+        set.insert(name("ads.example.com"), Matching::DomainAndSubdomains);
+        set.insert(name("tracker.net"), Matching::SubdomainsOnly);
 
-        assert!(set.matches("ads.example.com"));
-        assert!(set.matches("x.y.ads.example.com"));
-        assert!(!set.matches("example.com"));
-        assert!(!set.matches("bads.example.com"));
-        assert!(!set.matches("tracker.net"));
-        assert!(set.matches("a.tracker.net"));
-        assert!(!set.matches(""));
+        assert!(set.matches(&name("ads.example.com")));
+        assert!(set.matches(&name("x.y.ads.example.com")));
+        assert!(!set.matches(&name("example.com")));
+        assert!(!set.matches(&name("bads.example.com")));
+        assert!(!set.matches(&name("tracker.net")));
+        assert!(set.matches(&name("a.tracker.net")));
+        assert!(!set.matches(&name("")));
 
         // Adding the same name again widens what it matches.
-        set.insert("tracker.net", Matching::DomainAndSubdomains);
-        assert!(set.matches("tracker.net"));
+        set.insert(name("tracker.net"), Matching::DomainAndSubdomains);
+        assert!(set.matches(&name("tracker.net")));
         assert_eq!(set.len(), 2);
     }
 
@@ -96,13 +88,13 @@ mod tests {
         let mut set = DomainSet::new();
         for i in 0..20_000 {
             set.insert(
-                &format!("host{i}.example.org"),
+                name(&format!("host{i}.example.org")),
                 Matching::DomainAndSubdomains,
             );
         }
         set.shrink_to_fit();
         assert_eq!(set.len(), 20_000);
-        assert!((0..20_000).all(|i| set.matches(&format!("www.host{i}.example.org"))));
-        assert!(!set.matches("host20000.example.org"));
+        assert!((0..20_000).all(|i| set.matches(&name(&format!("www.host{i}.example.org")))));
+        assert!(!set.matches(&name("host20000.example.org")));
     }
 }

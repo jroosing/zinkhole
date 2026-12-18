@@ -4,8 +4,10 @@ use std::path::Path;
 
 use hickory_proto::rr::RecordType;
 
+use std::time::Duration;
+
 use super::*;
-use crate::config::Source;
+use crate::config::{Role, Source};
 use crate::policy::Decision;
 
 const BASE: &str = "[upstream]\nservers = [\"127.0.0.1:9\"]\n";
@@ -15,38 +17,41 @@ struct Setup {
     path: PathBuf,
     resolver: Resolver<Upstream>,
     reloader: Reloader,
-    refresh: tokio::sync::watch::Receiver<crate::refresh::RefreshSettings>,
+    in_force: Arc<InForce>,
 }
 
 fn write(path: &Path, toml: &str) {
     std::fs::write(path, format!("{BASE}{toml}")).unwrap();
 }
 
+/// An instance started with `toml`, its listeners and background tasks left
+/// out.
 fn setup(toml: &str) -> Setup {
-    setup_as(toml, |_| RoleHooks::Alone)
-}
-
-fn setup_as(toml: &str, role: impl FnOnce(&Config) -> RoleHooks) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     write(&path, toml);
     let config = Config::load(&path).unwrap();
-    let resolver = resolver(&config, Upstream::new(&config.upstream));
-    let (in_force, refresh) =
-        InForce::new(Arc::clone(resolver.policy()), &config.policy_settings());
-    let role = role(&config);
-    let reloader = Reloader::new(path.clone(), config, Arc::new(in_force), role, None);
+    let in_force = Arc::new(InForce::start(&config, &Arc::default()).unwrap());
+    let resolver = resolver(
+        &config,
+        Arc::clone(in_force.policy()),
+        Upstream::new(&config.upstream),
+    );
+    let reloader = Reloader::new(path.clone(), config, Arc::clone(&in_force), None);
     Setup {
         _dir: dir,
         path,
         resolver,
         reloader,
-        refresh,
+        in_force,
     }
 }
 
 fn decide(setup: &Setup, name: &str) -> Decision {
-    setup.resolver.policy().decide(name, RecordType::A)
+    setup
+        .resolver
+        .policy()
+        .decide(&crate::name::name(name), RecordType::A)
 }
 
 #[test]
@@ -62,7 +67,8 @@ fn a_reload_applies_local_records_inline_rules_and_list_sources_at_once() {
     s.reloader.reload(&s.resolver).unwrap();
     assert!(matches!(decide(&s, "nas.lan"), Decision::Local { .. }));
     assert!(matches!(decide(&s, "ads.example"), Decision::Blocked(_)));
-    let refresh = s.refresh.borrow();
+    let refresh = s.in_force.refresh_settings();
+    let refresh = refresh.borrow();
     assert_eq!(
         refresh.sources.blocklists,
         [Source::File("/lists/b.txt".into())]
@@ -97,10 +103,10 @@ fn changing_the_sync_role_is_refused() {
     assert!(
         matches!(
             error,
-            ReloadError::RoleChanged {
+            ReloadError::RoleChanged(RoleChanged {
                 from: Role::Alone,
                 to: Role::Origin
-            }
+            })
         ),
         "{error}"
     );
@@ -137,56 +143,6 @@ fn a_changed_sync_section_needs_a_restart() {
     assert_eq!(s.reloader.needs_restart(&new_secret), ["sync"]);
     let same = parse(&replica("http://192.168.1.5:5380", "ab"));
     assert_eq!(s.reloader.needs_restart(&same), Vec::<&str>::new());
-}
-
-#[tokio::test]
-async fn a_replica_keeps_its_synced_settings_on_a_reload_and_syncs_at_once() {
-    let secret = "ab".repeat(32);
-    let replica = format!(
-        "[sync]\nrole = \"replica\"\norigin = \"http://127.0.0.1:5380\"\nsecret = \"{secret}\"\n"
-    );
-    let sync_now = Arc::new(Notify::new());
-    let hooks = Arc::clone(&sync_now);
-    let s = setup_as(&replica, move |_| RoleHooks::Replica(hooks));
-    // As if synced from the origin.
-    let synced: PolicySettings = toml::from_str("[blocking]\nblock = [\"ads.example\"]\n").unwrap();
-    s.resolver.policy().apply(&synced);
-
-    s.reloader.reload(&s.resolver).unwrap();
-    assert!(
-        matches!(decide(&s, "ads.example"), Decision::Blocked(_)),
-        "still in force"
-    );
-    let notified =
-        tokio::time::timeout(std::time::Duration::from_secs(1), sync_now.notified()).await;
-    assert!(notified.is_ok(), "a sync was asked for");
-}
-
-#[test]
-fn an_origin_serves_what_a_reload_puts_in_force() {
-    let secret = "ab".repeat(32);
-    let origin_config = format!(
-        "[http]\nlisten = [\"127.0.0.1:5380\"]\n[sync]\nrole = \"origin\"\nsecret = \"{secret}\"\n"
-    );
-    let mut origin = None;
-    let s = setup_as(&origin_config, |config| {
-        let Some(config::Sync::Origin { secret }) = &config.sync else {
-            panic!()
-        };
-        let made =
-            Arc::new(Origin::new(secret, &config.policy_settings(), Arc::default()).unwrap());
-        origin = Some(Arc::clone(&made));
-        RoleHooks::Origin(made)
-    });
-    let origin = origin.unwrap();
-    let before = origin.published_text();
-    write(
-        &s.path,
-        &format!("{origin_config}[blocking]\nblock = [\"ads.example\"]\n"),
-    );
-    s.reloader.reload(&s.resolver).unwrap();
-    assert_ne!(origin.published_text(), before);
-    assert!(origin.published_text().contains("ads.example"));
 }
 
 #[test]

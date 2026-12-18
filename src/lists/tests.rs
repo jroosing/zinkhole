@@ -1,10 +1,6 @@
 //! Loading lists from files and from HTTP(S) stubs on loopback.
 
-use hickory_proto::rr::RecordType;
-
 use super::*;
-use crate::config::Config;
-use crate::policy::{Decision, Policy, Replacement};
 use crate::stub::{HttpStub, Reply};
 
 fn loader(roots: Option<&rustls::RootCertStore>) -> Loader {
@@ -25,15 +21,64 @@ fn sources(blocklists: &[String], allowlists: &[String]) -> Sources {
 
 /// Which sources loaded, in order.
 fn results(lists: &Lists) -> Vec<bool> {
-    lists.results().map(|(_, _, loaded)| loaded).collect()
+    lists.sources().iter().map(|source| source.loaded).collect()
 }
 
-/// True if the Policy with `lists` blocks `name`.
-fn blocks(lists: Lists, name: &str) -> bool {
-    let config = Config::parse("[upstream]\nservers = [\"9.9.9.9\"]\n").unwrap();
-    let policy = Policy::new(&config.policy_settings());
-    assert_eq!(policy.replace_lists(lists), Replacement::Replaced);
-    matches!(policy.decide(name, RecordType::A), Decision::Blocked(_))
+fn blocks(lists: &Lists, name: &str) -> bool {
+    let name = crate::name::name(name);
+    lists.block().matches(&name) && !lists.allow().matches(&name)
+}
+
+#[test]
+fn lists_never_replace_better_ones_from_the_same_sources() {
+    let abc = sources(
+        &["/a.txt".to_owned(), "/b.txt".to_owned()],
+        &["/c.txt".to_owned()],
+    );
+    let load = |a: bool, b: bool, c: bool| {
+        Lists::from_texts(&abc, &[a, b, c].map(|loaded| loaded.then_some("x.example")))
+    };
+    for (new, current, may) in [
+        // As good, or better: fresher rules win.
+        (load(true, true, true), load(true, true, true), true),
+        (load(true, true, true), load(true, false, false), true),
+        (load(true, false, true), load(true, false, true), true),
+        (load(false, false, false), load(false, false, false), true),
+        // A source that loaded before failed.
+        (load(true, false, true), load(true, true, true), false),
+        // Also when the current lists are not complete, as with a source
+        // that is gone for good.
+        (load(false, false, false), load(true, false, true), false),
+        (load(true, false, false), load(true, false, true), false),
+        (load(false, true, true), load(true, false, true), false),
+    ] {
+        assert_eq!(
+            new.may_replace(&current),
+            may,
+            "{:?} over {:?}",
+            results(&new),
+            results(&current)
+        );
+    }
+}
+
+#[test]
+fn lists_from_other_sources_always_replace_the_current_ones() {
+    let a = sources(&["/a.txt".to_owned()], &[]);
+    let current = Lists::from_texts(&a, &[Some("x.example")]);
+    for other in [
+        sources(&["/b.txt".to_owned()], &[]),
+        sources(&[], &["/a.txt".to_owned()]),
+        sources(&["/a.txt".to_owned(), "/b.txt".to_owned()], &[]),
+    ] {
+        let texts = vec![None; other.blocklists.len() + other.allowlists.len()];
+        assert!(
+            Lists::from_texts(&other, &texts).may_replace(&current),
+            "{other:?}"
+        );
+    }
+    assert!(Lists::from_texts(&Sources::default(), &[]).may_replace(&current));
+    assert!(Lists::from_texts(&a, &[None]).may_replace(&Lists::empty()));
 }
 
 #[tokio::test]
@@ -59,8 +104,8 @@ async fn lists_load_from_files_and_urls_and_allowlists_win() {
         ))
         .await;
     assert!(lists.is_complete());
-    assert_eq!((lists.blocked_domains(), lists.allowed_domains()), (3, 2));
-    assert!(blocks(lists, "x.ads.example"));
+    assert_eq!((lists.block().len(), lists.allow().len()), (3, 2));
+    assert!(blocks(&lists, "x.ads.example"));
 }
 
 #[tokio::test]
@@ -74,7 +119,7 @@ async fn gzip_lists_are_decompressed() {
         .load(sources(&[http.url("/list.gz")], &[]))
         .await;
     assert!(lists.is_complete());
-    assert_eq!(lists.blocked_domains(), 2);
+    assert_eq!(lists.block().len(), 2);
 }
 
 #[tokio::test]
@@ -94,7 +139,7 @@ async fn a_failed_source_makes_the_lists_incomplete_and_the_others_still_load() 
         .await;
     assert!(!lists.is_complete());
     assert_eq!(results(&lists), [false, false, true]);
-    assert!(blocks(lists, "ads.example"));
+    assert!(blocks(&lists, "ads.example"));
 }
 
 #[tokio::test]
@@ -170,7 +215,7 @@ async fn a_certificate_nobody_vouches_for_fails() {
 async fn no_sources_make_complete_empty_lists() {
     let lists = loader(None).load(Sources::default()).await;
     assert!(lists.is_complete());
-    assert_eq!(lists.blocked_domains(), 0);
+    assert_eq!(lists.block().len(), 0);
 }
 
 #[test]
@@ -243,5 +288,5 @@ async fn a_load_that_runs_out_of_time_keeps_what_loaded_and_fails_the_rest() {
     );
     assert_eq!(results(&lists), [true, false, false]);
     assert_eq!(http.requests(), 2, "the last source was not even asked");
-    assert!(blocks(lists, "ads.example"), "the first list is kept");
+    assert!(blocks(&lists, "ads.example"), "the first list is kept");
 }

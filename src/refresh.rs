@@ -10,7 +10,7 @@
 //! - When a Reload changes the sources, the running load is canceled and a
 //!   new one starts at once, with a fresh retry delay.
 //!
-//! [`Schedule`] decides, given the time; [`run`] carries out its decisions.
+//! `Schedule` decides, given the time; [`run`] carries out its decisions.
 
 use std::future::pending;
 use std::sync::Arc;
@@ -22,9 +22,9 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::PolicySettings;
-use crate::lists::{self, Loader};
+use crate::lists::{self, Lists, Loader, Sources};
 use crate::metrics;
-use crate::policy::{Lists, Policy, Replacement, Sources};
+use crate::policy::{Policy, Replacement};
 
 /// A load still running after this is canceled: a backstop, as the Loader
 /// ends a load at [`lists::LOAD_TIMEOUT`] on its own.
@@ -54,14 +54,23 @@ impl RefreshSettings {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Action {
+enum Action {
     Idle,
     Start,
-    Cancel,
+    Cancel(Canceled),
+}
+
+/// Why a running load is canceled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Canceled {
+    /// Its sources are no longer the ones in force.
+    Outdated,
+    /// It runs for longer than [`LOAD_BACKSTOP`].
+    Hung,
 }
 
 #[derive(Debug, Default)]
-pub struct Schedule {
+struct Schedule {
     /// When the running load started.
     running_since: Option<Instant>,
     /// When the last complete load finished.
@@ -75,12 +84,14 @@ pub struct Schedule {
 
 impl Schedule {
     /// What to do at `now`, with the Refresh `interval` in force.
-    #[must_use]
-    pub fn next(&self, now: Instant, interval: Option<Duration>) -> Action {
+    fn next(&self, now: Instant, interval: Option<Duration>) -> Action {
         if let Some(since) = self.running_since {
             // A load of outdated sources is not worth finishing.
-            if self.sources_changed || now.duration_since(since) > LOAD_BACKSTOP {
-                return Action::Cancel;
+            if self.sources_changed {
+                return Action::Cancel(Canceled::Outdated);
+            }
+            if now.duration_since(since) > LOAD_BACKSTOP {
+                return Action::Cancel(Canceled::Hung);
             }
             return Action::Idle;
         }
@@ -97,8 +108,7 @@ impl Schedule {
 
     /// When the next load starts, if one is due later; None while one runs
     /// or is about to start, and when no Refresh is configured.
-    #[must_use]
-    pub fn due(&self, interval: Option<Duration>) -> Option<Instant> {
+    fn due(&self, interval: Option<Duration>) -> Option<Instant> {
         if self.running_since.is_some() || self.sources_changed {
             return None;
         }
@@ -119,14 +129,14 @@ impl Schedule {
         }
     }
 
-    pub fn started(&mut self, now: Instant) {
+    fn started(&mut self, now: Instant) {
         self.running_since = Some(now);
         self.sources_changed = false;
     }
 
     /// The load ended (after a [`Action::Cancel`]: incomplete). Returns the
     /// retry delay if the load counts as failed.
-    pub fn finished(
+    fn finished(
         &mut self,
         now: Instant,
         complete: bool,
@@ -153,7 +163,7 @@ impl Schedule {
 
     /// A Reload changed the sources: load them at once, with a fresh retry
     /// delay.
-    pub fn sources_changed(&mut self) {
+    fn sources_changed(&mut self) {
         self.sources_changed = true;
         self.failures = 0;
     }
@@ -189,11 +199,11 @@ pub async fn run(
                 load = Some(tokio::spawn(async move { loader.load(sources).await }));
                 schedule.started(now);
             }
-            Action::Cancel => {
+            Action::Cancel(why) => {
                 if let Some(task) = load.take() {
                     task.abort();
                 }
-                if !schedule.sources_changed {
+                if why == Canceled::Hung {
                     tracing::warn!(
                         "loading the lists took longer than {} minutes, canceled",
                         LOAD_BACKSTOP.as_secs() / 60

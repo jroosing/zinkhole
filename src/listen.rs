@@ -21,6 +21,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
+use crate::clients::{self, AllowedClients};
+
 /// Pause after a failed receive or accept (such as too many open files), so
 /// a broken socket is never spun on.
 pub(crate) const BACKOFF: Duration = Duration::from_millis(10);
@@ -166,12 +168,6 @@ fn bind(address: SocketAddr, kind: Type, ipv6_only: bool) -> Result<Socket, Unav
     }
 }
 
-/// The client as `allow_clients` sees it: an IPv4 client of a dual-stack
-/// socket by its IPv4 address.
-pub(crate) fn client(from: SocketAddr) -> IpAddr {
-    from.ip().to_canonical()
-}
-
 /// The connections a listener serves at once: so many in all, and so many
 /// of them per client address.
 #[derive(Debug)]
@@ -243,7 +239,7 @@ pub(crate) struct Admitted {
     pub(crate) stream: TcpStream,
     /// Where it comes from, for the log.
     pub(crate) from: SocketAddr,
-    /// Its client, as `allow_clients` sees it.
+    /// Its client ([`clients::client`]).
     pub(crate) client: IpAddr,
     /// Its place within the limits: keep it for as long as the connection.
     pub(crate) slot: Slot,
@@ -257,7 +253,7 @@ pub(crate) struct Admitted {
 pub(crate) async fn accept(
     listener: &TcpListener,
     protocol: &str,
-    allowed: impl Fn(IpAddr) -> bool,
+    allowed: &AllowedClients,
     limits: &Arc<Limits>,
     shutdown: &CancellationToken,
 ) -> Option<Admitted> {
@@ -274,8 +270,8 @@ pub(crate) async fn accept(
                 continue;
             }
         };
-        let client = client(from);
-        if !allowed(client) {
+        let client = clients::client(from);
+        if !allowed.allow(client) {
             continue;
         }
         let Some(slot) = limits.admit(client) else {

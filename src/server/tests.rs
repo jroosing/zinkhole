@@ -11,6 +11,7 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::config::Config;
+use crate::policy::Policy;
 use crate::resolver::Outcome;
 use crate::serve;
 use crate::stub::{Behaviour, PlainStub};
@@ -41,7 +42,11 @@ async fn start_on(addresses: &[SocketAddr], toml: &str) -> Running {
         upstream.address
     );
     let config = Config::parse(&text).unwrap_or_else(|e| panic!("{e}"));
-    let resolver = Arc::new(serve::resolver(&config, Upstream::new(&config.upstream)));
+    let resolver = Arc::new(serve::resolver(
+        &config,
+        Arc::new(Policy::new(&config.policy_settings())),
+        Upstream::new(&config.upstream),
+    ));
     let listeners = Listeners::bind(addresses).unwrap();
     let address = listeners.addresses()[0];
     let shutdown = CancellationToken::new();

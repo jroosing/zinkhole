@@ -427,15 +427,16 @@ run locally (`publish --dry-run`).
 | `main.rs`, `serve.rs` | The CLI; wiring the parts together, signals, Reload |
 | `config.rs` | The TOML config: typed, validated |
 | `server.rs`, `listen.rs` | UDP and TCP listeners: a task per query, TCP limits; binding and admitting connections, shared with the HTTP port |
+| `clients.rs` | The Allowed clients, for DNS and HTTP alike |
 | `resolver.rs` | The query pipeline above, query counting and log |
 | `policy.rs` | The Policy: local records, rules, forwarded zones and private names, and blocked aliases (ADR-0001) |
-| `local.rs`, `domain_set.rs`, `rules.rs`, `name.rs` | Local records and reverse lookups; domain sets with subdomain matching; the list line parser |
+| `local.rs`, `domain_set.rs`, `rules.rs`, `name.rs` | Local records and reverse lookups; domain sets with subdomain matching; the list line parser; normalized names |
 | `answer.rs` | Building responses: local, blocked, negative, truncated |
-| `cache.rs` | The answer cache (moka), with serve-stale |
+| `lookups.rs`, `cache.rs` | Answers from upstream: one lookup per question at a time, failures remembered, serve-stale; the answer cache (moka) |
 | `upstream.rs` | Failover; plain DNS with TCP fallback; DNS over HTTPS and QUIC (hickory) |
-| `lists.rs`, `refresh.rs` | Streaming list downloads; when lists load |
-| `settings.rs` | Putting Policy settings in force, for a Reload, a Sync or a start |
-| `sync.rs` | The origin's endpoint, the replica's fetch and state file, sealing |
+| `lists.rs`, `refresh.rs` | The lists: sources, streaming downloads, and whether new lists replace the current ones; when lists load |
+| `settings.rs` | The Policy settings in force, by sync role: from the file or from the origin, at a start, a Reload or a Sync |
+| `sync.rs` | The Sync exchange: the origin's endpoint, the replica's fetch and state file, sealing |
 | `http.rs`, `metrics.rs` | The HTTP port; the Prometheus metrics |
 | `logging.rs`, `tls.rs`, `client.rs` | Log output; TLS with the compiled-in roots; what the HTTP clients share |
 
@@ -460,10 +461,11 @@ works on one snapshot.
 inline rules while lists download in the background, which also lets the
 host resolve the list servers' names through zinkhole itself. Lists are
 streamed line by line, never held whole, and capped at 64 MiB each. A source
-that has not finished after 2 minutes counts as failed. If a refresh fails
-partway, the previous complete lists stay in use and the refresh is retried
-with backoff; after a reload that changes the lists, the new ones are used
-right away, even if some failed.
+that has not finished after 2 minutes counts as failed. If a source that
+loaded before fails in a refresh, the previous lists stay in use and the
+refresh is retried with backoff, also when another source was already
+failing; after a reload that changes the lists, the new ones are used right
+away, even if some failed.
 
 ## Security
 

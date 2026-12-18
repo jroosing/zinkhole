@@ -1,4 +1,5 @@
-//! Loading the lists from their sources: http(s) URLs and files.
+//! The lists: where they come from ([`Sources`]), loading them ([`Loader`]),
+//! and their rules, ready for the Policy ([`Lists`]).
 //!
 //! Each source is streamed through the [`ListParser`] into one set of
 //! [`Lists`], so a list is never held whole. A source fails when:
@@ -10,8 +11,8 @@
 //! - a list configured as `https://` is redirected to plain `http://`, where
 //!   anyone on the way could rewrite its rules.
 //!
-//! Rules read before a source failed are kept; the [`Lists`] are then not
-//! complete, and the Policy decides whether they replace the current ones.
+//! Rules read before a source failed are kept. Whether such lists may take the
+//! place of the ones in force is for [`Lists::may_replace`] to say.
 
 use std::io;
 use std::path::Path;
@@ -22,8 +23,8 @@ use reqwest::redirect;
 use tokio::io::AsyncReadExt;
 
 use crate::client::{self, ClientError};
-use crate::config::Source;
-use crate::policy::{Lists, ListsBuilder, Sources};
+use crate::config::{PolicySettings, Source};
+use crate::domain_set::DomainSet;
 use crate::rules::{ListCounts, ListParser, ListTooLarge, Rule};
 
 /// The most one source may hold, decompressed.
@@ -58,6 +59,168 @@ pub enum LoadError {
 impl From<reqwest::Error> for LoadError {
     fn from(error: reqwest::Error) -> Self {
         LoadError::Http(client::error_text(error))
+    }
+}
+
+/// Whether a list's rules block or allow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListKind {
+    /// Its rules block, except Adblock `@@` exceptions, which allow.
+    Block,
+    /// Every rule allows, whatever its syntax.
+    Allow,
+}
+
+impl ListKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ListKind::Block => "block",
+            ListKind::Allow => "allow",
+        }
+    }
+}
+
+/// The list sources to load, in config order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Sources {
+    pub blocklists: Vec<Source>,
+    pub allowlists: Vec<Source>,
+}
+
+impl Sources {
+    #[must_use]
+    pub fn of(settings: &PolicySettings) -> Sources {
+        Sources {
+            blocklists: settings.blocking.lists.clone(),
+            allowlists: settings.blocking.allowlists.clone(),
+        }
+    }
+
+    /// Every source in the order it loads: the blocklists, then the
+    /// allowlists.
+    fn into_places(self) -> impl Iterator<Item = Place> {
+        let places = |sources: Vec<Source>, kind| {
+            sources
+                .into_iter()
+                .enumerate()
+                .map(move |(index, source)| Place {
+                    source,
+                    kind,
+                    index,
+                })
+        };
+        places(self.blocklists, ListKind::Block).chain(places(self.allowlists, ListKind::Allow))
+    }
+}
+
+/// A source and where the settings have it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    pub source: Source,
+    pub kind: ListKind,
+    /// Its place among the sources of its kind.
+    pub index: usize,
+}
+
+/// What a load made of one source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedSource {
+    pub place: Place,
+    /// False if it did not load completely.
+    pub loaded: bool,
+}
+
+/// The rules of every list, merged into one block set and one allow set, and
+/// which sources they came from.
+#[derive(Debug, Default)]
+pub struct Lists {
+    block: DomainSet,
+    allow: DomainSet,
+    sources: Vec<LoadedSource>,
+}
+
+impl Lists {
+    /// No rules from no sources: what is in force until the first load.
+    #[must_use]
+    pub fn empty() -> Lists {
+        Lists::default()
+    }
+
+    /// The names the lists block; an allow rule may still win.
+    #[must_use]
+    pub fn block(&self) -> &DomainSet {
+        &self.block
+    }
+
+    /// The names the lists allow.
+    #[must_use]
+    pub fn allow(&self) -> &DomainSet {
+        &self.allow
+    }
+
+    /// Each source and whether it loaded, in the order they loaded.
+    #[must_use]
+    pub fn sources(&self) -> &[LoadedSource] {
+        &self.sources
+    }
+
+    /// True if every source loaded.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.sources.iter().all(|source| source.loaded)
+    }
+
+    /// Whether these lists, just loaded, may take the place of `current`: not
+    /// if a source that loaded for `current` failed this time, because a
+    /// failed Refresh must not weaken blocking. After a change of sources
+    /// they always may: a list that was removed must stop blocking, even if a
+    /// newly added one is broken.
+    #[must_use]
+    pub fn may_replace(&self, current: &Lists) -> bool {
+        let same_sources = self
+            .sources
+            .iter()
+            .map(|source| &source.place)
+            .eq(current.sources.iter().map(|source| &source.place));
+        let lost_one = self
+            .sources
+            .iter()
+            .zip(&current.sources)
+            .any(|(new, old)| old.loaded && !new.loaded);
+        !(same_sources && lost_one)
+    }
+
+    fn add(&mut self, kind: ListKind, rule: Rule) {
+        let set = if kind == ListKind::Allow || rule.exception {
+            &mut self.allow
+        } else {
+            &mut self.block
+        };
+        set.insert(rule.name, rule.matching);
+    }
+
+    /// Lists as if loaded from `sources`: each one's text, or None for one
+    /// that failed.
+    #[cfg(test)]
+    pub(crate) fn from_texts(sources: &Sources, texts: &[Option<&str>]) -> Lists {
+        let places: Vec<Place> = sources.clone().into_places().collect();
+        assert_eq!(places.len(), texts.len(), "a text per source");
+        let mut lists = Lists::empty();
+        for (place, text) in places.into_iter().zip(texts) {
+            for rule in text
+                .unwrap_or_default()
+                .lines()
+                .flat_map(|line| crate::rules::parse_line(line).rules)
+            {
+                lists.add(place.kind, rule);
+            }
+            lists.sources.push(LoadedSource {
+                place,
+                loaded: text.is_some(),
+            });
+        }
+        lists
     }
 }
 
@@ -123,10 +286,10 @@ impl Loader {
     pub async fn load(&self, sources: Sources) -> Lists {
         let started = Instant::now();
         let deadline = started + self.load_timeout;
-        let mut builder = ListsBuilder::new(sources.clone());
-        let mut failed = 0;
-        for (source, kind) in sources.iter() {
-            let mut sink = |rule: Rule| builder.add(kind, &rule);
+        let mut lists = Lists::empty();
+        for place in sources.into_places() {
+            let source = &place.source;
+            let mut sink = |rule: Rule| lists.add(place.kind, rule);
             let left = deadline.saturating_duration_since(Instant::now());
             let loaded = if left.is_zero() {
                 Err(LoadError::LoadTimeout)
@@ -139,8 +302,7 @@ impl Loader {
                     .await
                     .unwrap_or(Err(LoadError::Timeout(self.source_timeout)))
             };
-            builder.source_done(loaded.is_ok());
-            match loaded {
+            match &loaded {
                 Ok(counts) => tracing::info!(
                     source = %shown(source),
                     rules = counts.rules,
@@ -148,23 +310,26 @@ impl Loader {
                     "list loaded"
                 ),
                 Err(error) => {
-                    failed += 1;
                     tracing::warn!(source = %shown(source), %error, "list not loaded");
                 }
             }
+            lists.sources.push(LoadedSource {
+                place,
+                loaded: loaded.is_ok(),
+            });
         }
-        let lists = builder.finish();
-        if sources.is_empty() {
-            return lists;
+        lists.block.shrink_to_fit();
+        lists.allow.shrink_to_fit();
+        if !lists.sources.is_empty() {
+            tracing::info!(
+                blocked_domains = lists.block.len(),
+                allowed_domains = lists.allow.len(),
+                sources = lists.sources.len(),
+                failed = lists.sources.iter().filter(|source| !source.loaded).count(),
+                millis = started.elapsed().as_millis(),
+                "lists loaded"
+            );
         }
-        tracing::info!(
-            blocked_domains = lists.blocked_domains(),
-            allowed_domains = lists.allowed_domains(),
-            sources = sources.len(),
-            failed,
-            millis = started.elapsed().as_millis(),
-            "lists loaded"
-        );
         lists
     }
 

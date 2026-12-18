@@ -8,8 +8,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 use zinkhole::config::{self, Config};
-use zinkhole::lists::Loader;
-use zinkhole::policy::{Policy, Sources};
+use zinkhole::lists::{Loader, Sources};
+use zinkhole::policy::Policy;
 use zinkhole::{healthcheck, secret};
 
 /// A DNS blocker and local DNS server for home networks.
