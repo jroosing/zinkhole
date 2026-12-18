@@ -400,14 +400,15 @@ supported.
 ### Releasing
 
 A release is a tag; GitHub Actions does the rest (see
-[.github/workflows/ci.yml](.github/workflows/ci.yml)). The version lives in
-`Cargo.toml` only.
+[.github/workflows/ci.yml](.github/workflows/ci.yml)). From a clean,
+up-to-date `main`:
 
 ```sh
-# 1. Bump `version` in Cargo.toml, commit.
-# 2. Tag exactly v<version> and push the tag.
-git tag v3.0.0 && git push origin main v3.0.0
+./deploy/release.sh v1.1.1
 ```
+
+It sets the version in `Cargo.toml` and `Cargo.lock`, commits that, tags it
+and pushes both.
 
 On a `v*` tag the pipeline runs the checks, **fails if the tag does not
 match `Cargo.toml`**, builds static `x86_64` and `aarch64` musl binaries on

@@ -8,8 +8,7 @@
 #                and publish them as a public GitHub release, and push the
 #                image to ghcr.io/jroosing/zinkhole (<version> and latest)
 #
-# To release: bump `version` in Cargo.toml, commit, then
-#   git tag v<version> && git push origin v<version>
+# To release, from main: deploy/release.sh v<x.y.z>
 #
 # The release logic lives in deploy/ci/release.sh, so it also runs locally.
 
@@ -39,7 +38,7 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
       - uses: EmbarkStudios/cargo-deny-action@v2
-      - run: shellcheck -x deploy/proxmox/*.sh deploy/proxmox/ct/*.sh deploy/proxmox/install/*.sh deploy/ci/*.sh deploy/install.sh deploy/sync/test.sh
+      - run: shellcheck -x deploy/proxmox/*.sh deploy/proxmox/ct/*.sh deploy/proxmox/install/*.sh deploy/ci/*.sh deploy/install.sh deploy/release.sh deploy/sync/test.sh
 
   build:
     strategy:
