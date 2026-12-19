@@ -31,12 +31,8 @@ die() {
 
 [ "$(id -u)" -eq 0 ] || die "run this as root"
 [ -x "$installed" ] || die "zinkhole is not installed in this container"
-case "$(uname -m)" in
-x86_64) arch=x86_64 ;;
-aarch64 | arm64) arch=aarch64 ;;
-*) die "unsupported architecture $(uname -m)" ;;
-esac
-bin_name=zinkhole-$arch-linux-musl
+[ "$(uname -m)" = x86_64 ] || die "unsupported architecture $(uname -m)"
+bin_name=zinkhole-x86_64-linux-musl
 
 # A newer origin may send settings that an older replica does not know yet.
 if grep -Eq '^role[[:space:]]*=[[:space:]]*"origin"' "$config" 2>/dev/null; then

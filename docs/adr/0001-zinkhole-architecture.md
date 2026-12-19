@@ -4,7 +4,7 @@ status: accepted
 
 # zinkhole's architecture
 
-zinkhole is a DNS blocker and local DNS server for a home network: one static binary and one config file, on a Raspberry Pi, in a Proxmox container or in Docker. It parses untrusted packets from the LAN and untrusted lists from the internet, and it is the network's resolver: when it is down, nothing on the network finds anything. The vocabulary is in `CONTEXT.md`.
+zinkhole is a DNS blocker and local DNS server for a home network: one static binary and one config file, on a small server, in a Proxmox container or in Docker. It parses untrusted packets from the LAN and untrusted lists from the internet, and it is the network's resolver: when it is down, nothing on the network finds anything. The vocabulary is in `CONTEXT.md`.
 
 This record describes the design as the code has it today. It replaces the earlier ADRs 0001 to 0006.
 
@@ -71,7 +71,7 @@ This record describes the design as the code has it today. It replaces the earli
 
 - **Code settings.** `Cargo.toml` forbids `unsafe` in zinkhole's own code and denies `unwrap`, `expect`, `panic!`, indexing and `todo!` outside tests, with `clippy::pedantic` as warnings. Release builds keep overflow checks and unwind on panic, so a panic ends one query's task and not the server.
 - **Toolchain.** The latest stable Rust (`rust-toolchain.toml`), edition 2024. `Cargo.lock` is committed, `cargo-deny` checks advisories, licenses and sources, and Dependabot keeps crates current.
-- **CI** (`.github/workflows/ci.yml`, `deploy/ci/release.sh`). Every push runs formatting, clippy with `-D warnings`, the tests, `cargo-deny` and `shellcheck`, and builds static musl binaries for x86_64 and aarch64 on runners of each architecture. A tag `v<version>` that matches `Cargo.toml` publishes a GitHub release with the binaries, `update.sh`, the deploy bundle and `SHA256SUMS`, and pushes a multi-arch image to GHCR.
+- **CI** (`.github/workflows/ci.yml`, `deploy/ci/release.sh`). Every push runs formatting, clippy with `-D warnings`, the tests, `cargo-deny` and `shellcheck`, and builds the static x86_64 musl binary. A tag `v<version>` that matches `Cargo.toml` publishes a GitHub release with the binary, `update.sh`, the deploy bundle and `SHA256SUMS`, and pushes the linux/amd64 image to GHCR.
 - **Installer** (`deploy/install.sh`). Checks the config with the new binary, installs the service (a sandboxed systemd unit with `DynamicUser`, or OpenRC as the user `zinkhole`), starts it, and puts the previous binary back if the new one does not answer within 15 seconds. The config file is installed mode 644 so the unprivileged service can read it.
 - **Docker.** The default image is `FROM scratch` with the binary and the example config, running as uid 65532 with `zinkhole healthcheck` as its health check; an `alpine` target adds a shell.
 - **Proxmox** (`deploy/proxmox/`). `ct/zinkhole.sh` runs on the node on the Proxmox VE community scripts' engine (`community-scripts/core`), which creates the container. `install/zinkhole-install.sh` runs inside it: it downloads the latest release, checks it against `SHA256SUMS`, asks for the sync role and writes the config. An origin's secret is not printed; the script says where to read it. `update` in the container runs the latest release's `update.sh`, which checks the new binary against the current config before installing it.

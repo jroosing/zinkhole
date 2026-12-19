@@ -140,14 +140,14 @@ On Proxmox, one command creates the container for you: see
 
 ### Debian, Ubuntu or Alpine: as a system service
 
-Take the binary for the machine from the
+Take the binary from the
 [latest release](https://github.com/jroosing/zinkhole/releases/latest)
-(`zinkhole-x86_64-linux-musl` or `zinkhole-aarch64-linux-musl`, static, so
-they run on any Linux), with `zinkhole-deploy.tar.gz` and `SHA256SUMS`:
+(`zinkhole-x86_64-linux-musl`, static, so it runs on any x86_64 Linux), with
+`zinkhole-deploy.tar.gz` and `SHA256SUMS`:
 
 ```sh
 base=https://github.com/jroosing/zinkhole/releases/latest/download
-bin=zinkhole-$(uname -m)-linux-musl
+bin=zinkhole-x86_64-linux-musl
 curl -fsSLO $base/$bin && curl -fsSLO $base/zinkhole-deploy.tar.gz && curl -fsSLO $base/SHA256SUMS
 grep -E " ($bin|zinkhole-deploy.tar.gz)\$" SHA256SUMS | sha256sum -c -    # must print "OK" twice
 chmod +x $bin && tar -xzf zinkhole-deploy.tar.gz
@@ -256,9 +256,8 @@ never forward port 53 from the internet to it.
 
 The image is `FROM scratch`: the static binary, which carries its own root
 certificates, and a config, 9 MB in all. It runs as an unprivileged user and
-has a health check (`zinkhole healthcheck`). Images for `linux/amd64` and
-`linux/arm64` are published as `ghcr.io/jroosing/zinkhole:<version>` and
-`:latest`.
+has a health check (`zinkhole healthcheck`). Images for `linux/amd64` are
+published as `ghcr.io/jroosing/zinkhole:<version>` and `:latest`.
 
 ```sh
 cp config.example.toml config.toml     # then edit it
@@ -392,10 +391,8 @@ cargo deny check               # licenses, advisories, sources
 ```
 
 A static Linux binary: `cargo build --release --target
-x86_64-unknown-linux-musl` (or `aarch64-…`) on a machine of that
-architecture with `musl-tools`; or `docker build .`, which builds one inside
-the image. Releases contain `x86_64` and `aarch64`; 32-bit platforms are not
-supported.
+x86_64-unknown-linux-musl` on an x86_64 machine with `musl-tools`; or
+`docker build .`, which builds one inside the image. Releases are for x86_64.
 
 ### Releasing
 
@@ -413,12 +410,11 @@ It sets the version in `Cargo.toml` and `Cargo.lock`, commits that, tags it
 and pushes both.
 
 On a `v*` tag the pipeline runs the checks, **fails if the tag does not
-match `Cargo.toml`**, builds static `x86_64` and `aarch64` musl binaries on
-runners of each architecture, packs the container updater (`update.sh`),
-`zinkhole-deploy.tar.gz` (the installer, service files and example config)
-and the `LICENSE`, writes `SHA256SUMS`, publishes everything as a GitHub
-release, and pushes the image to GHCR. Downloads work without a login, at
-stable links such as
+match `Cargo.toml`**, builds the static `x86_64` musl binary, packs the
+container updater (`update.sh`), `zinkhole-deploy.tar.gz` (the installer,
+service files and example config) and the `LICENSE`, writes `SHA256SUMS`,
+publishes everything as a GitHub release, and pushes the image to GHCR.
+Downloads work without a login, at stable links such as
 `https://github.com/jroosing/zinkhole/releases/latest/download/SHA256SUMS`.
 The steps are in [deploy/ci/release.sh](deploy/ci/release.sh), so they also
 run locally (`publish --dry-run`).

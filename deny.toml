@@ -2,10 +2,7 @@
 # (docs/adr/0001). Run with `cargo deny check`.
 
 [graph]
-targets = [
-    "x86_64-unknown-linux-musl",
-    "aarch64-unknown-linux-musl",
-]
+targets = ["x86_64-unknown-linux-musl"]
 
 [advisories]
 # Every advisory fails the check, unmaintained crates included.

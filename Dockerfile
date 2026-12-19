@@ -10,14 +10,14 @@
 # `docker kill -s USR1 zinkhole`. See docker-compose.yml for a hardened setup.
 #
 # By default the binary is built from source here, for the platform being
-# built (other platforms build under emulation). The release images use the
-# release binaries instead, built natively per architecture by CI:
-#   docker buildx build --build-arg BINARY=dist --platform linux/amd64,linux/arm64 .
-# which expects dist/docker/linux/<arch>/zinkhole.
+# built (other platforms build under emulation). The release image
+# (linux/amd64) uses the release binary instead, built by CI:
+#   docker buildx build --build-arg BINARY=dist --platform linux/amd64 .
+# which expects dist/zinkhole-x86_64-linux-musl.
 
 ARG RUST_VERSION=1.100
 ARG ALPINE_VERSION=3.25.1
-# source: build here; dist: take the binary from dist/docker/<platform>/.
+# source: build here; dist: take the release binary from dist/.
 ARG BINARY=source
 
 # --- A static musl binary, built from source --------------------------------
@@ -30,17 +30,17 @@ COPY src ./src
 RUN cargo build --release --locked \
     && install -D -m 755 target/release/zinkhole /out/zinkhole
 
-# --- Or the release binary for the platform ---------------------------------
+# --- Or the release binary --------------------------------------------------
 FROM scratch AS binary-dist
-ARG TARGETPLATFORM
-COPY dist/docker/${TARGETPLATFORM}/zinkhole /out/zinkhole
+# CI's artifacts lose the executable bit.
+COPY --chmod=755 dist/zinkhole-x86_64-linux-musl /out/zinkhole
 
 FROM binary-${BINARY} AS binary
 
 # An empty state directory for replicas (sync), owned by the runtime user,
 # so a new named volume on it starts out writable. Made on the build
-# platform: a multi-arch build of the default image then runs nothing under
-# emulation.
+# platform: building the release image on another platform then runs nothing
+# under emulation.
 FROM --platform=$BUILDPLATFORM alpine:${ALPINE_VERSION} AS state
 RUN install -d -o 65532 -g 65532 /out/state
 

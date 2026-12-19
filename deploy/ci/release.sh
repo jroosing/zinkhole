@@ -4,10 +4,8 @@
 #
 #   deploy/ci/release.sh version            print the version from Cargo.toml
 #   deploy/ci/release.sh check-tag TAG      fail unless TAG is v<that version>
-#   deploy/ci/release.sh binary ARCH        build dist/zinkhole-ARCH-linux-musl
-#                                           (x86_64 or aarch64, on that machine)
-#   deploy/ci/release.sh image-layout       put the binaries where the image
-#                                           build takes them (BINARY=dist)
+#   deploy/ci/release.sh binary             build dist/zinkhole-x86_64-linux-musl
+#                                           (on an x86_64 machine)
 #   deploy/ci/release.sh bundle             add the scripts, the deploy bundle,
 #                                           LICENSE and SHA256SUMS to dist/
 #   deploy/ci/release.sh publish [--dry-run]  upload dist/ and create the release
@@ -16,6 +14,7 @@
 set -eu
 
 dist=dist
+binary=zinkhole-x86_64-linux-musl
 
 die() {
 	echo "error: $*" >&2
@@ -36,37 +35,18 @@ check_tag() {
 	echo "tag $1 matches Cargo.toml"
 }
 
-# A static musl binary for ARCH. Built on a machine of that architecture, so
-# aws-lc's C parts need only musl-gcc (musl-tools), no cross-compiler.
+# The static musl binary. Built on an x86_64 machine, so aws-lc's C parts need
+# only musl-gcc (musl-tools), no cross-compiler.
 binary() {
-	[ $# -eq 1 ] || die "usage: release.sh binary x86_64|aarch64"
-	case "$1" in
-	x86_64 | aarch64) ;;
-	*) die "unsupported architecture '$1'" ;;
-	esac
-	target="$1-unknown-linux-musl"
+	target=x86_64-unknown-linux-musl
 	cargo build --release --locked --target "$target"
 	mkdir -p "$dist"
-	install -m 755 "target/$target/release/zinkhole" "$dist/zinkhole-$1-linux-musl"
-	echo "built $dist/zinkhole-$1-linux-musl ($(version))"
-}
-
-# dist/docker/<platform>/zinkhole, as the Dockerfile's BINARY=dist expects.
-image_layout() {
-	for pair in x86_64:amd64 aarch64:arm64; do
-		arch=${pair%%:*}
-		platform=${pair#*:}
-		[ -e "$dist/zinkhole-$arch-linux-musl" ] || die "missing $dist/zinkhole-$arch-linux-musl: run 'binary $arch' first"
-		mkdir -p "$dist/docker/linux/$platform"
-		install -m 755 "$dist/zinkhole-$arch-linux-musl" "$dist/docker/linux/$platform/zinkhole"
-	done
-	echo "laid out $dist/docker for the image build"
+	install -m 755 "target/$target/release/zinkhole" "$dist/$binary"
+	echo "built $dist/$binary ($(version))"
 }
 
 bundle() {
-	for arch in x86_64 aarch64; do
-		[ -e "$dist/zinkhole-$arch-linux-musl" ] || die "missing $dist/zinkhole-$arch-linux-musl: run 'binary $arch' first"
-	done
+	[ -e "$dist/$binary" ] || die "missing $dist/$binary: run 'binary' first"
 	# The container's updater travels with the release it belongs to; `update`
 	# fetches it from there (docs/adr/0001). The Proxmox install scripts
 	# themselves are served from the repository, as the community-scripts
@@ -116,14 +96,13 @@ Verify downloads with SHA256SUMS."
 	echo "released $tag"
 }
 
-[ $# -ge 1 ] || die "usage: release.sh version|check-tag|binary|image-layout|bundle|publish"
+[ $# -ge 1 ] || die "usage: release.sh version|check-tag|binary|bundle|publish"
 cmd=$1
 shift
 case "$cmd" in
 version) version ;;
 check-tag) check_tag "$@" ;;
-binary) binary "$@" ;;
-image-layout) image_layout ;;
+binary) binary ;;
 bundle) bundle ;;
 publish) publish "$@" ;;
 *) die "unknown command '$cmd'" ;;

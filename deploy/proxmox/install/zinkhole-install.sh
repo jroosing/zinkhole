@@ -85,7 +85,7 @@ fi
 # Downloading is written here and in update.sh (from the release): neither
 # has the bundle before it downloads it.
 msg_info "Downloading zinkhole"
-BIN="zinkhole-$(arch_resolve x86_64 aarch64)-linux-musl"
+BIN="zinkhole-x86_64-linux-musl"
 WORK=$(mktemp -d)
 curl -fsSL -o "$WORK/SHA256SUMS" "$RELEASES/latest/download/SHA256SUMS"
 for file in "$BIN" zinkhole-deploy.tar.gz; do
