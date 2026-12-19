@@ -50,6 +50,11 @@ pub enum LoadError {
     Status(StatusCode),
     #[error(transparent)]
     TooLarge(#[from] ListTooLarge),
+    /// Most likely an error page, sent as if it were the list.
+    #[error("not a list: none of its {0} lines is a rule")]
+    NoRules(u64),
+    #[error("the server sent nothing")]
+    Empty,
     #[error("{0}")]
     Http(String),
     #[error(transparent)]
@@ -359,7 +364,17 @@ impl Loader {
             }
             Source::File(path) => read_file(path, &mut parser, sink).await?,
         }
-        Ok(parser.finish(sink))
+        // Taken for a list, what is none would replace the real one, and
+        // nothing would be blocked any more. A list of comments only is fine,
+        // and so is an empty file of one's own.
+        let counts = parser.finish(sink);
+        if counts.rules == 0 && counts.skipped > 0 {
+            return Err(LoadError::NoRules(counts.lines));
+        }
+        if counts.lines == 0 && matches!(source, Source::Url(_)) {
+            return Err(LoadError::Empty);
+        }
+        Ok(counts)
     }
 }
 

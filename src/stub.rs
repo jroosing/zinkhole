@@ -307,6 +307,10 @@ fn certificate(
     (certificate, key, roots)
 }
 
+/// Where the DNS-over-HTTPS stub answers: with a query, which is as much a
+/// part of the URL as the path.
+const DOH_PATH: &str = "/dns-query?account=1";
+
 /// A DNS-over-HTTPS server for `doh.test` on a loopback port.
 #[derive(Debug)]
 pub(crate) struct DohStub {
@@ -351,7 +355,7 @@ impl DohStub {
     /// The config line for this server.
     pub(crate) fn config(&self) -> String {
         format!(
-            "{{ url = \"https://doh.test:{}/dns-query\", address = \"127.0.0.1\" }}",
+            "{{ url = \"https://doh.test:{}{DOH_PATH}\", address = \"127.0.0.1\" }}",
             self.address.port()
         )
     }
@@ -382,6 +386,16 @@ async fn serve_doh(
             // Requests left unanswered stay open, as on a stalled server.
             let mut unanswered = Vec::new();
             while let Some(Ok((request, mut respond))) = connection.accept().await {
+                if request
+                    .uri()
+                    .path_and_query()
+                    .map(http::uri::PathAndQuery::as_str)
+                    != Some(DOH_PATH)
+                {
+                    let head = http::Response::builder().status(404).body(()).unwrap();
+                    let _ = respond.send_response(head, true);
+                    continue;
+                }
                 let mut body = request.into_body();
                 let mut query = Vec::new();
                 while let Some(Ok(chunk)) = body.data().await {

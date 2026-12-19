@@ -7,7 +7,8 @@
 //! and a question no server answered (or whose answer was bogus) is not asked
 //! again for [`FAILURE_TTL`]. Nor does a query wait for a server to be free:
 //! with `upstream.max_in_flight` questions under way, the next one fails at
-//! once.
+//! once, and so does a query that would be one too many waiting for the
+//! answer to another ([`MAX_WAITING`]).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -85,6 +86,10 @@ pub const FAILURE_TTL: Duration = Duration::from_secs(5);
 /// The most failed questions remembered at once.
 const MAX_FAILURES: u64 = 10_000;
 
+/// The most queries that wait for the answers to other queries. Without a
+/// limit, a flood of queries for one slow name would fill the memory.
+pub const MAX_WAITING: usize = 512;
+
 /// What an upstream lookup came to, for every query that waited on it.
 type Fetched = Result<Message, ForwardError>;
 
@@ -101,6 +106,8 @@ pub struct Lookups<F> {
     in_flight: Semaphore,
     /// The upstream lookups under way.
     pending: Pending,
+    /// Queries that wait for one of those, of [`MAX_WAITING`].
+    waiting: Semaphore,
     /// Questions whose last lookup failed, for [`FAILURE_TTL`].
     failures: moka::sync::Cache<Key, ForwardError>,
 }
@@ -117,6 +124,7 @@ impl<F: Forwarder> Lookups<F> {
                 usize::try_from(config.upstream.max_in_flight).unwrap_or(Semaphore::MAX_PERMITS),
             ),
             pending: Mutex::new(HashMap::new()),
+            waiting: Semaphore::new(MAX_WAITING),
             failures: moka::sync::Cache::builder()
                 .max_capacity(MAX_FAILURES)
                 .time_to_live(FAILURE_TTL)
@@ -159,7 +167,7 @@ impl<F: Forwarder> Lookups<F> {
             Some(failure) => Err(failure),
             None => match self.lookup(&key) {
                 // Asked already: its answer is this query's too.
-                Lookup::Join(mut answer) => match answer.wait_for(Option::is_some).await {
+                Lookup::Join(mut answer, _place) => match answer.wait_for(Option::is_some).await {
                     Ok(fetched) => fetched.clone().unwrap_or(Err(ForwardError::NoAnswer)),
                     // The lookup was abandoned (the server is stopping).
                     Err(_) => Err(ForwardError::NoAnswer),
@@ -193,7 +201,10 @@ impl<F: Forwarder> Lookups<F> {
     fn lookup(&self, key: &Key) -> Lookup<'_> {
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(answer) = pending.get(key) {
-            return Lookup::Join(answer.clone());
+            return match self.waiting.try_acquire() {
+                Ok(place) => Lookup::Join(answer.clone(), place),
+                Err(_) => Lookup::Busy,
+            };
         }
         let Ok(permit) = self.in_flight.try_acquire() else {
             return Lookup::Busy;
@@ -230,11 +241,15 @@ impl<F: Forwarder> Lookups<F> {
 
 /// Who asks upstream for a question.
 enum Lookup<'a> {
-    /// Another query is asking: wait for its answer.
-    Join(watch::Receiver<Option<Fetched>>),
+    /// Another query is asking: wait for its answer, in this place.
+    Join(
+        watch::Receiver<Option<Fetched>>,
+        tokio::sync::SemaphorePermit<'a>,
+    ),
     /// This query asks, and tells the others.
     Lead(Lead<'a>),
-    /// Nobody is asking, and every upstream slot is taken.
+    /// Nobody is asking and every upstream slot is taken, or too many wait
+    /// for an answer already.
     Busy,
 }
 

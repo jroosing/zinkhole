@@ -39,14 +39,33 @@ pub enum Error {
     },
     #[error("{} is larger than {} KiB", path.display(), MAX_FILE_SIZE / 1024)]
     TooLarge { path: PathBuf },
-    /// Names the line and column.
-    #[error("{0}")]
-    Parse(#[from] toml::de::Error),
+    #[error("line {line}, column {column}: {message}")]
+    Parse {
+        line: usize,
+        column: usize,
+        message: String,
+    },
     #[error("{key}: {message}")]
     Invalid { key: String, message: String },
     /// A parse or validation error in the file at `path`.
     #[error("{}: {source}", path.display())]
     InFile { path: PathBuf, source: Box<Error> },
+}
+
+/// `text` as TOML. An error names the line but never repeats it, as
+/// [`toml`]'s own does: the line may hold the Sync secret, or a URL with a
+/// password or a token, and errors go to the log.
+fn from_toml<T: de::DeserializeOwned>(text: &str) -> Result<T, Error> {
+    toml::from_str(text).map_err(|error: toml::de::Error| {
+        let start = error.span().map_or(0, |span| span.start);
+        let before = text.get(..start).unwrap_or_default();
+        let on_line = before.rsplit('\n').next().unwrap_or_default();
+        Error::Parse {
+            line: before.matches('\n').count() + 1,
+            column: on_line.chars().count() + 1,
+            message: error.message().to_owned(),
+        }
+    })
 }
 
 fn invalid(key: impl Into<String>, message: impl Into<String>) -> Error {
@@ -105,7 +124,7 @@ impl Config {
     /// When the text is not valid TOML, has unknown keys or invalid values, or
     /// its settings contradict each other.
     pub fn parse(text: &str) -> Result<Config, Error> {
-        let config: Config = toml::from_str(text)?;
+        let config: Config = from_toml(text)?;
         config.validate()?;
         Ok(config)
     }
@@ -249,7 +268,7 @@ impl Server {
     /// When the text is not valid settings, or they do not fit this
     /// instance (such as a forwarded zone pointing at it).
     pub fn synced_settings(&self, text: &str) -> Result<PolicySettings, Error> {
-        let settings: PolicySettings = toml::from_str(text)?;
+        let settings: PolicySettings = from_toml(text)?;
         self.check_settings(&settings)?;
         Ok(settings)
     }
@@ -438,6 +457,10 @@ impl TryFrom<RawEncryptedServer> for EncryptedServer {
 
     fn try_from(raw: RawEncryptedServer) -> Result<Self, Self::Error> {
         let url = raw.url;
+        // Before any error that repeats the URL.
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err("no user or password in the URL".to_owned());
+        }
         let default_port = match url.scheme() {
             "https" => 443,
             "quic" => DOQ_PORT,
@@ -450,13 +473,18 @@ impl TryFrom<RawEncryptedServer> for EncryptedServer {
         if url.scheme() == "quic" && (!matches!(url.path(), "" | "/") || url.query().is_some()) {
             return Err(format!("'{url}': DNS over QUIC has no path or query"));
         }
-        if !url.username().is_empty() || url.password().is_some() {
-            return Err(format!("'{url}': no user or password in the URL"));
-        }
-        let tls_name = url
-            .host_str()
-            .ok_or_else(|| format!("'{url}' has no host"))?
-            .to_owned();
+        let tls_name = match url.host() {
+            None => return Err(format!("'{url}' has no host")),
+            // In HTTP the name is also the request's host, where an IPv6
+            // address is bracketed; hickory takes one spelling for both.
+            Some(url::Host::Ipv6(_)) if url.scheme() == "https" => {
+                return Err(format!(
+                    "'{url}': the host is an IPv6 address: use the server's name"
+                ));
+            }
+            Some(url::Host::Ipv6(ip)) => ip.to_string(),
+            Some(host) => host.to_string(),
+        };
         let port = url.port().unwrap_or(default_port);
         Ok(EncryptedServer {
             address: SocketAddr::new(raw.address, port),
@@ -546,11 +574,12 @@ impl TryFrom<String> for Source {
 
     fn try_from(text: String) -> Result<Self, Self::Error> {
         if text.contains("://") {
-            let url = Url::parse(&text).map_err(|e| format!("invalid URL '{text}': {e}"))?;
+            // The errors do not repeat the URL: it may hold a password.
+            let url = Url::parse(&text).map_err(|e| format!("invalid URL: {e}"))?;
             return match url.scheme() {
                 "http" | "https" => Ok(Source::Url(url)),
                 other => Err(format!(
-                    "'{text}': lists come from http(s):// URLs or files, not {other}://"
+                    "lists come from http(s):// URLs or files, not {other}://"
                 )),
             };
         }
@@ -1090,16 +1119,22 @@ servers = [
 servers = [
   { url = "quic://dns.adguard-dns.com", address = "94.140.14.14" },
   { url = "quic://doq.example:8853", address = "2001:db8::1" },
+  { url = "quic://[2001:db8::2]", address = "2001:db8::2" },
 ]"#,
         );
-        let [UpstreamServer::Quic(first), UpstreamServer::Quic(second)] =
-            quic.upstream.servers.as_slice()
+        let [
+            UpstreamServer::Quic(first),
+            UpstreamServer::Quic(second),
+            UpstreamServer::Quic(by_address),
+        ] = quic.upstream.servers.as_slice()
         else {
             panic!("DoQ expected")
         };
         assert_eq!(first.tls_name, "dns.adguard-dns.com");
         assert_eq!(first.address, "94.140.14.14:853".parse().unwrap());
         assert_eq!(second.address, "[2001:db8::1]:8853".parse().unwrap());
+        // As certificates and TLS have it: without the URL's brackets.
+        assert_eq!(by_address.tls_name, "2001:db8::2");
         assert_eq!(
             config.upstream.servers[1],
             UpstreamServer::Plain(DnsAddr("192.168.1.1:53".parse().unwrap()))
@@ -1124,6 +1159,10 @@ servers = [
         expect_error(
             "[upstream]\nservers = [{ url = \"quic://dns.adguard-dns.com/dns-query\", address = \"94.140.14.14\" }]\n",
             "no path",
+        );
+        expect_error(
+            "[upstream]\nservers = [{ url = \"https://[2620:fe::fe]/dns-query\", address = \"2620:fe::fe\" }]\n",
+            "an IPv6 address",
         );
         expect_error(
             "[upstream]\nservers = [{ url = \"https://dns.quad9.net/dns-query\" }]\n",
@@ -1153,6 +1192,49 @@ servers = [
             "[upstream]\nservers = [\"9.9.9.9\"]\n[blocking]\nallowlists = [\"/a.txt\", \"/a.txt\"]\n",
             "blocking.allowlists[1]: is listed twice",
         );
+    }
+
+    #[test]
+    fn errors_never_repeat_the_secret_or_a_password() {
+        let origin = format!("{UPSTREAM}[http]\nlisten = [\"127.0.0.1:5380\"]\n");
+        let server = "address = \"9.9.9.9\" }]\n";
+        for (text, line) in [
+            // No closing quote, no quotes, twice, and beside another mistake.
+            (
+                format!("{origin}[sync]\nrole = \"origin\"\nsecret = \"{SECRET}\n"),
+                7,
+            ),
+            (
+                format!("{origin}[sync]\nrole = \"origin\"\nsecret = {SECRET}\n"),
+                7,
+            ),
+            (
+                format!("{origin}[sync]\nsecret = \"{SECRET}\"\nsecret = \"{SECRET}\"\n"),
+                7,
+            ),
+            (
+                format!("sync = {{ role = \"orgin\", secret = \"{SECRET}\" }}\n{UPSTREAM}"),
+                1,
+            ),
+            (
+                format!(
+                    "[upstream]\nservers = [{{ url = \"https://u:{SECRET}@x.example/q\", {server}"
+                ),
+                2,
+            ),
+            (
+                format!("{UPSTREAM}[blocking]\nlists = [\"ftp://u:{SECRET}@x.example/l\"]\n"),
+                4,
+            ),
+            (
+                format!("{UPSTREAM}[blocking]\nlists = [\"https://u:{SECRET}@:x/\"]\n"),
+                4,
+            ),
+        ] {
+            let error = Config::parse(&text).expect_err("rejected").to_string();
+            assert!(!error.contains(&SECRET[..16]), "{error}");
+            assert!(error.contains(&format!("line {line}")), "{error}");
+        }
     }
 
     #[test]

@@ -209,3 +209,25 @@ async fn queries_waiting_on_a_lookup_that_is_canceled_fail_at_once_and_the_next_
     assert!(is_fresh(&find(&l, "example.com.").await));
     assert_eq!(l.forwarder().calls(), 2);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_so_many_queries_wait_for_one_answer_and_the_rest_fail_at_once() {
+    let l = lookups(Scripted::Slow(Duration::from_secs(1)));
+    let asking: Vec<_> = (0..=MAX_WAITING)
+        .map(|_| finding(&l, "example.com."))
+        .collect();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let started = Instant::now();
+    assert_eq!(find(&l, "example.com.").await, Found::Nothing);
+    store_expired(&l, "example.com.");
+    assert!(is_stale(&find(&l, "example.com.").await));
+    assert!(started.elapsed() < Duration::from_millis(300));
+
+    // Those that wait get the answer, and leave their places to others.
+    for task in asking {
+        assert!(is_fresh(&task.await.unwrap()));
+    }
+    assert_eq!(l.forwarder().calls(), 1);
+    assert_eq!(l.waiting.available_permits(), MAX_WAITING);
+}

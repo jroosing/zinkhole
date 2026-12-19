@@ -142,6 +142,38 @@ async fn a_failed_source_makes_the_lists_incomplete_and_the_others_still_load() 
     assert!(blocks(&lists, "ads.example"));
 }
 
+/// A list server's error page, say, sent with status 200: were it taken for a
+/// list, it would replace the real one and nothing would be blocked.
+#[tokio::test]
+async fn what_is_no_list_does_not_load_but_one_with_only_comments_does() {
+    let http = HttpStub::start(false).await;
+    http.route(
+        "/page.html",
+        Reply::Body("<html><body>\n<h1>Try again later</h1>\n</body></html>\n".to_owned()),
+    );
+    http.route("/empty.txt", Reply::Body(String::new()));
+    http.route(
+        "/comments.txt",
+        Reply::Body("# nothing allowed yet\n".to_owned()),
+    );
+    // One's own file may well be empty.
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("mine.txt");
+    std::fs::write(&file, "").unwrap();
+    let lists = loader(None)
+        .load(sources(
+            &[
+                http.url("/page.html"),
+                http.url("/empty.txt"),
+                http.url("/comments.txt"),
+                file.display().to_string(),
+            ],
+            &[],
+        ))
+        .await;
+    assert_eq!(results(&lists), [false, false, true, true]);
+}
+
 #[tokio::test]
 async fn a_list_over_its_size_limit_fails() {
     let http = HttpStub::start(false).await;

@@ -4,6 +4,8 @@
 //!
 //! - UDP queries larger than any real query are dropped, and so are those
 //!   from clients that may not query, before anything is done for them.
+//! - So many UDP queries are worked on at once; the next ones wait in the
+//!   socket's buffer, and the system drops what does not fit there.
 //! - TCP connections from clients that may not query are closed at once, so
 //!   they never hold a connection; so is a connection beyond the 16 served at
 //!   once, or beyond 4 from one client address.
@@ -20,16 +22,23 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::clients;
 use crate::listen::{self, Admitted, BindError, Limits, Unbound};
-use crate::lookups::Forwarder;
+use crate::lookups::{Forwarder, MAX_WAITING};
 use crate::resolver::{Resolver, Transport};
 
 /// Larger queries are dropped; real ones are well under 512 bytes.
 pub const MAX_QUERY_LEN: usize = 4096;
+/// UDP queries worked on at once, over all listeners: without a limit, a flood
+/// of queries would fill the memory. Fewer than these can be waiting for an
+/// upstream server (`upstream.max_in_flight`, at most 1024, and
+/// [`MAX_WAITING`]), so there is always room for queries that need none.
+const UDP_QUERIES: usize = 2048;
+const _: () = assert!(UDP_QUERIES > 1024 + MAX_WAITING);
 /// TCP connections served at once, over all listeners.
 const TCP_CONNECTIONS: usize = 16;
 /// Of those, the most one client address may hold.
@@ -110,10 +119,12 @@ pub async fn serve<F: Forwarder + 'static>(
         .collect::<io::Result<Vec<_>>>()?;
     let tasks = TaskTracker::new();
     let limits = Limits::new(TCP_CONNECTIONS, TCP_PER_CLIENT);
+    let places = Arc::new(Semaphore::new(UDP_QUERIES));
     for socket in udp {
         tasks.spawn(serve_udp(
             socket,
             Arc::clone(&resolver),
+            Arc::clone(&places),
             tasks.clone(),
             shutdown.clone(),
         ));
@@ -136,6 +147,7 @@ pub async fn serve<F: Forwarder + 'static>(
 async fn serve_udp<F: Forwarder + 'static>(
     socket: Arc<UdpSocket>,
     resolver: Arc<Resolver<F>>,
+    places: Arc<Semaphore>,
     tasks: TaskTracker,
     shutdown: CancellationToken,
 ) {
@@ -164,6 +176,14 @@ async fn serve_udp<F: Forwarder + 'static>(
         if resolver.drops_unread(client) {
             continue;
         }
+        // The places are never closed: an error means the server is stopping.
+        let place = tokio::select! {
+            () = shutdown.cancelled() => return,
+            place = Arc::clone(&places).acquire_owned() => match place {
+                Ok(place) => place,
+                Err(_) => return,
+            },
+        };
         let query = query.to_vec();
         let (socket, resolver) = (Arc::clone(&socket), Arc::clone(&resolver));
         tasks.spawn(shutdown.clone().run_until_cancelled_owned(async move {
@@ -173,6 +193,7 @@ async fn serve_udp<F: Forwarder + 'static>(
             {
                 tracing::debug!(%from, %error, "udp send failed");
             }
+            drop(place);
         }));
     }
 }

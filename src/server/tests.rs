@@ -37,8 +37,18 @@ impl Running {
 /// stub that answers 1.2.3.4; `toml` adds to the config.
 async fn start_on(addresses: &[SocketAddr], toml: &str) -> Running {
     let upstream = PlainStub::start(Behaviour::Answer).await;
+    start_with(addresses, toml, upstream, 500)
+}
+
+/// The same with this `upstream`, given up on after `timeout_ms`.
+fn start_with(
+    addresses: &[SocketAddr],
+    toml: &str,
+    upstream: PlainStub,
+    timeout_ms: u32,
+) -> Running {
     let text = format!(
-        "{toml}\n[upstream]\nservers = [\"{}\"]\ntimeout_ms = 500\n[local.records]\n\"nas.lan\" = \"192.168.1.10\"\n",
+        "{toml}\n[upstream]\nservers = [\"{}\"]\ntimeout_ms = {timeout_ms}\n[local.records]\n\"nas.lan\" = \"192.168.1.10\"\n",
         upstream.address
     );
     let config = Config::parse(&text).unwrap_or_else(|e| panic!("{e}"));
@@ -184,6 +194,34 @@ async fn udp_queries_larger_than_4096_bytes_are_dropped() {
     );
     bytes.push(0);
     assert!(udp_exchange(server.address, &bytes).await.is_none());
+    server.stop().await;
+}
+
+/// However many queries arrive, so many are worked on at once, with room to
+/// spare for those that need no server: memory cannot grow, and local names
+/// are still answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flood_of_queries_takes_only_so_many_tasks_and_local_names_are_answered() {
+    let silent = PlainStub::start(Behaviour::Silent).await;
+    let server = start_with(
+        &[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
+        "",
+        silent,
+        5000,
+    );
+    let flood = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let same = query("slow.example.").to_vec().unwrap();
+    for i in 0..UDP_QUERIES * 2 {
+        flood.send_to(&same, server.address).await.unwrap();
+        if i % 64 == 0 {
+            // No faster than the socket's buffer takes them.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+    let local = udp_ask(server.address, "nas.lan.").await.unwrap();
+    assert_eq!(first_a(&local), Some(Ipv4Addr::new(192, 168, 1, 10)));
+    let failed = server.resolver.queries().count(Outcome::Failed);
+    assert!(failed > 0, "those with no place to wait failed at once");
     server.stop().await;
 }
 

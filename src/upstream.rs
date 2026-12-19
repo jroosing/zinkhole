@@ -38,6 +38,7 @@ use hickory_proto::op::{
 };
 use hickory_proto::rr::RecordType;
 use rustls::ClientConfig;
+use url::Position;
 
 use crate::config::{self, UpstreamServer};
 use crate::lookups::{ForwardError, Forwarder, Target};
@@ -457,7 +458,7 @@ enum Transport {
 
 /// Which protocol an encrypted connection speaks.
 enum Protocol {
-    /// DNS over HTTPS, at this path.
+    /// DNS over HTTPS, at this path (with the URL's query, if it has one).
     Https { path: Arc<str> },
     /// DNS over QUIC (RFC 9250).
     Quic,
@@ -512,7 +513,7 @@ impl Server {
         let (name, transport) = match server {
             UpstreamServer::Plain(address) => (address.0.to_string(), Transport::Plain(address.0)),
             UpstreamServer::Https(server) => {
-                let path = server.url.path().into();
+                let path = server.url[Position::BeforePath..Position::AfterQuery].into();
                 Server::encrypted(server, Protocol::Https { path }, tls)
             }
             UpstreamServer::Quic(server) => Server::encrypted(server, Protocol::Quic, tls),
