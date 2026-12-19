@@ -82,6 +82,15 @@ bundle() {
 	(cd "$dist" && ls -l)
 }
 
+# What CHANGELOG.md says about VERSION, if anything: the lines below its
+# "## VERSION" heading, up to the next one.
+changes() {
+	awk -v heading="## $1" '
+		/^## / { found = ($0 == heading); next }
+		found && (started || NF) { started = 1; print }
+	' CHANGELOG.md
+}
+
 publish() {
 	dry=no
 	[ "${1:-}" = "--dry-run" ] && dry=yes
@@ -89,14 +98,16 @@ publish() {
 	tag=${GITHUB_REF_NAME:?}
 	check_tag "$tag"
 	v=$(version)
-	notes="zinkhole $v
+	changes=$(changes "$v")
+	notes="${changes:-zinkhole $v}
 
 Verify downloads with SHA256SUMS."
 	if [ "$dry" = yes ]; then
 		for file in "$dist"/*; do
 			echo "would upload $(basename "$file")"
 		done
-		echo "would create release $tag"
+		echo "would create release $tag:"
+		echo "$notes"
 		return 0
 	fi
 	# gh reads GH_TOKEN. Release assets are served at

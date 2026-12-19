@@ -401,7 +401,9 @@ supported.
 
 A release is a tag; GitHub Actions does the rest (see
 [.github/workflows/ci.yml](.github/workflows/ci.yml)). From a clean,
-up-to-date `main`:
+up-to-date `main`, with what changed described in
+[CHANGELOG.md](CHANGELOG.md) under the new version (it becomes the text of the
+release):
 
 ```sh
 ./deploy/release.sh v1.1.1
@@ -451,9 +453,9 @@ most `upstream.max_in_flight` upstream exchanges run at once; a cache miss
 beyond that is answered SERVFAIL at once, so in an upstream outage local
 names and cached answers keep answering instantly and memory cannot grow.
 Queries for a name already being asked upstream wait for that answer
-rather than asking again, and a name that got no answer is not asked again
-for 5 seconds, so a busy network does not get zinkhole rate-limited by its
-upstream servers.
+rather than asking again (at most 512 do), and a name that got no answer is
+not asked again for 5 seconds, so a busy network does not get zinkhole
+rate-limited by its upstream servers.
 The Policy and lists are immutable once built: a reload or a list refresh
 builds new ones on the side and swaps them in atomically, and each query
 works on one snapshot.
@@ -462,11 +464,12 @@ works on one snapshot.
 inline rules while lists download in the background, which also lets the
 host resolve the list servers' names through zinkhole itself. Lists are
 streamed line by line, never held whole, and capped at 64 MiB each. A source
-that has not finished after 2 minutes counts as failed. If a source that
-loaded before fails in a refresh, the previous lists stay in use and the
-refresh is retried with backoff, also when another source was already
-failing; after a reload that changes the lists, the new ones are used right
-away, even if some failed.
+that has not finished after 2 minutes counts as failed, and so does one that
+holds no rules at all, such as an error page. If a source that loaded before
+fails in a refresh, the previous lists stay in use and the refresh is retried
+with backoff, also when another source was already failing; after a reload
+that changes the lists, the new ones are used right away, even if some
+failed.
 
 ## Security
 
@@ -481,15 +484,17 @@ away, even if some failed.
 - Only allowed client networks are answered (default: private ranges), so
   an accidentally exposed port is not an open resolver; UDP queries from
   others are dropped, not answered, so the server cannot be used to reflect
-  traffic. TCP: at most 16 connections, 4 per client address, closed after 5
-  seconds idle or 100 queries. Zone transfers and non-IN classes are
+  traffic. At most 2048 UDP queries are worked on at once, so a flood cannot
+  fill the memory. TCP: at most 16 connections, 4 per client address, closed
+  after 5 seconds idle or 100 queries. Zone transfers and non-IN classes are
   refused.
 - Lists are fetched over TLS (plain `http://` sources produce a warning, and
   an `https://` list that redirects to `http://` is refused), with size and
   time limits.
 - Sync: sealed with XChaCha20-Poly1305 under keys derived (HKDF-SHA256) from
   a 256-bit secret, per request (ADR-0001); the state file is sealed too and
-  readable by its owner only. The secret is never logged.
+  readable by its owner only. The secret is never logged: errors in the
+  config name the line but do not repeat it.
 - The HTTP port answers only `server.allow_clients`, gives a request head 2
   seconds, serves one request per connection and at most 16 at once, 4 per
   client address. The config file is limited to 1 MiB.
