@@ -16,7 +16,7 @@
 # which expects dist/docker/linux/<arch>/zinkhole.
 
 ARG RUST_VERSION=1.100
-ARG ALPINE_VERSION=3.25.0
+ARG ALPINE_VERSION=3.25.1
 # source: build here; dist: take the binary from dist/docker/<platform>/.
 ARG BINARY=source
 

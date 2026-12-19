@@ -3,10 +3,16 @@
 
 use url::Url;
 
+use crate::tls::TlsError;
+
 /// The client could not be set up.
 #[derive(Debug, thiserror::Error)]
-#[error("cannot set up the HTTP client: {0}")]
-pub struct ClientError(#[from] reqwest::Error);
+pub enum ClientError {
+    #[error(transparent)]
+    Tls(#[from] TlsError),
+    #[error("cannot set up the HTTP client: {0}")]
+    Http(#[from] reqwest::Error),
+}
 
 /// A client builder with what both clients want: TLS as `tls` says, zinkhole
 /// as the user agent, and no proxy taken from the environment.
@@ -56,7 +62,7 @@ mod tests {
     #[tokio::test]
     async fn an_error_names_its_cause_but_not_the_url() {
         // Nothing listens on port 1.
-        let client = builder(crate::tls::client_config(rustls::RootCertStore::empty()))
+        let client = builder(crate::tls::client_config(rustls::RootCertStore::empty()).unwrap())
             .build()
             .unwrap();
         let error = client

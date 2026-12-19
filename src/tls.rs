@@ -16,18 +16,22 @@ pub fn public_roots() -> RootCertStore {
     }
 }
 
+/// TLS could not be set up.
+#[derive(Debug, thiserror::Error)]
+#[error("cannot set up TLS: {0}")]
+pub struct TlsError(#[from] rustls::Error);
+
 /// A client config that trusts `roots`.
-#[must_use]
-pub fn client_config(roots: RootCertStore) -> ClientConfig {
+///
+/// # Errors
+///
+/// The provider does not support the default protocol versions.
+pub fn client_config(roots: RootCertStore) -> Result<ClientConfig, TlsError> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    match ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions() {
-        Ok(builder) => builder.with_root_certificates(roots).with_no_client_auth(),
-        // The provider supports the default versions; should that ever
-        // change, trust nothing rather than fail.
-        Err(_) => ClientConfig::builder()
-            .with_root_certificates(RootCertStore::empty())
-            .with_no_client_auth(),
-    }
+    Ok(ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth())
 }
 
 #[cfg(test)]
@@ -36,7 +40,7 @@ mod tests {
 
     #[test]
     fn the_post_quantum_key_exchange_comes_first() {
-        let config = client_config(public_roots());
+        let config = client_config(public_roots()).unwrap();
         let groups: Vec<String> = config
             .crypto_provider()
             .kx_groups

@@ -45,7 +45,7 @@ async fn start_on(addresses: &[SocketAddr], toml: &str) -> Running {
     let resolver = Arc::new(serve::resolver(
         &config,
         Arc::new(Policy::new(&config.policy_settings())),
-        Upstream::new(&config.upstream),
+        Upstream::new(&config.upstream).unwrap(),
     ));
     let listeners = Listeners::bind(addresses).unwrap();
     let address = listeners.addresses()[0];

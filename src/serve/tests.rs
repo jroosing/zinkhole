@@ -35,7 +35,7 @@ fn setup(toml: &str) -> Setup {
     let resolver = resolver(
         &config,
         Arc::clone(in_force.policy()),
-        Upstream::new(&config.upstream),
+        Upstream::new(&config.upstream).unwrap(),
     );
     let reloader = Reloader::new(path.clone(), config, Arc::clone(&in_force), None);
     Setup {

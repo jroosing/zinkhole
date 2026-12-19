@@ -36,6 +36,7 @@ use crate::refresh;
 use crate::resolver::Resolver;
 use crate::server::{self, Listeners};
 use crate::settings::{self, InForce, RoleChanged};
+use crate::tls::TlsError;
 use crate::upstream::Upstream;
 
 #[derive(Debug, thiserror::Error)]
@@ -46,6 +47,8 @@ pub enum ServeError {
     Bind(#[from] BindError),
     #[error(transparent)]
     Client(#[from] ClientError),
+    #[error(transparent)]
+    Tls(#[from] TlsError),
     #[error(transparent)]
     Io(#[from] io::Error),
     /// A background task ended while the server ran.
@@ -61,7 +64,7 @@ pub enum ServeError {
 /// # Errors
 ///
 /// The signal handlers cannot be set up, a listen address cannot be bound,
-/// a socket not served, the HTTP client for lists not set up, or the list
+/// a socket not served, TLS or the HTTP client for lists not set up, or the list
 /// Refresh, the Sync loop or the HTTP port ended on its own.
 pub async fn run(
     path: PathBuf,
@@ -87,7 +90,7 @@ pub async fn run(
     let resolver = Arc::new(resolver(
         &config,
         Arc::clone(in_force.policy()),
-        Upstream::new(&config.upstream),
+        Upstream::new(&config.upstream)?,
     ));
     resolver.log_queries(config.log.queries);
 

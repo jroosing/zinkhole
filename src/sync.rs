@@ -437,7 +437,7 @@ impl Replica {
     pub fn new(origin: &Url, secret: &Secret, state_dir: &Path) -> Result<Replica, ClientError> {
         let mut url = origin.clone();
         url.set_path(PATH);
-        let tls = crate::tls::client_config(crate::tls::public_roots());
+        let tls = crate::tls::client_config(crate::tls::public_roots())?;
         let client = client::builder(tls)
             .timeout(FETCH_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())

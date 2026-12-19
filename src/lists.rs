@@ -253,7 +253,7 @@ impl Loader {
         source_timeout: Duration,
         max_bytes: u64,
     ) -> Result<Loader, ClientError> {
-        let mut tls = crate::tls::client_config(roots);
+        let mut tls = crate::tls::client_config(roots)?;
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
         let client = client::builder(tls)
             .connect_timeout(CONNECT_TIMEOUT)

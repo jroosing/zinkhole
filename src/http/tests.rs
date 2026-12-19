@@ -27,7 +27,7 @@ fn start(allow_clients: &str) -> Running {
     let resolver = Arc::new(serve::resolver(
         &config,
         Arc::new(Policy::new(&config.policy_settings())),
-        Upstream::new(&config.upstream),
+        Upstream::new(&config.upstream).unwrap(),
     ));
     let listeners = HttpListeners::bind(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]).unwrap();
     let address = listeners.addresses()[0];

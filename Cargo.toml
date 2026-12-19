@@ -20,22 +20,22 @@ hickory-proto = { version = "0.26.4", default-features = false, features = ["std
 hkdf = "0.13.0"
 hmac = "0.13.0"
 hyper = { version = "1.13.1", features = ["server", "http1"] }
-hyper-util = { version = "0.1.21", features = ["tokio", "server", "http1", "service"] }
-indexmap = { version = "2.14.2", features = ["serde"] }
+hyper-util = { version = "0.1.22", features = ["tokio", "server", "http1", "service"] }
+indexmap = { version = "2.15.0", features = ["serde"] }
 ipnet = { version = "2.12.3", features = ["serde"] }
 moka = { version = "0.12.16", features = ["sync"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "gzip", "deflate"] }
-rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 secrecy = { version = "0.10.3", features = ["serde"] }
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 sha2 = { version = "0.11.3", default-features = false }
-socket2 = "0.6.5"
+socket2 = "0.6.7"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "fs", "io-util"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "fs", "io-util"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 toml = { version = "1.2.3", features = ["preserve_order"] }
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std", "ansi", "json", "registry"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "std", "ansi", "json", "registry"] }
 url = { version = "2.5.9", features = ["serde"] }
 webpki-roots = "1.0.12"
 
@@ -48,7 +48,7 @@ proptest = "1.12.0"
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "crypto"] }
 tempfile = "3.27.0"
 time = "0.3.55"
-tokio = { version = "1.54.1", features = ["test-util"] }
+tokio = { version = "1.54.2", features = ["test-util"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 
 # The safety bar (docs/adr/0001).

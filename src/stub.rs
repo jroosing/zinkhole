@@ -266,12 +266,21 @@ async fn serve_tcp(listener: TcpListener, state: Arc<State>) {
     }
 }
 
+/// What the stubs' TLS runs on. It takes the post-quantum key exchange and no
+/// other, so every test that reaches a stub over TLS or QUIC proves that
+/// zinkhole offers it.
+fn post_quantum_only() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    })
+}
+
 /// A TLS acceptor with a fresh certificate for `name`, offering `alpn`, and
 /// the roots that trust it.
 fn tls(name: &str, alpn: &[u8]) -> (tokio_rustls::TlsAcceptor, rustls::RootCertStore) {
     let (certificate, key, roots) = certificate(name);
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+    let mut config = rustls::ServerConfig::builder_with_provider(post_quantum_only())
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
@@ -600,13 +609,16 @@ impl DoqStub {
     /// answer, as an idle connection a server closed does.
     pub(crate) async fn start(behaviour: Behaviour, one_answer_per_connection: bool) -> DoqStub {
         let (certificate, key, roots) = certificate("doq.test");
-        let provider = rustls::crypto::aws_lc_rs::default_provider();
-        let certified =
-            rustls::sign::CertifiedKey::from_der(vec![certificate], key, &provider).unwrap();
-        let resolver = Arc::new(rustls::sign::SingleCertAndKey::from(certified));
+        let mut config = rustls::ServerConfig::builder_with_provider(post_quantum_only())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key)
+            .unwrap();
+        config.alpn_protocols = vec![b"doq".to_vec()];
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut server =
-            hickory_net::quic::QuicServer::new("127.0.0.1:0".parse().unwrap(), resolver)
-                .await
+            hickory_net::quic::QuicServer::with_socket_and_tls_config(socket, Arc::new(config))
                 .unwrap();
         let address = server.local_addr().unwrap();
         let state = State::new(behaviour);

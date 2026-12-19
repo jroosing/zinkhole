@@ -42,6 +42,7 @@ use rustls::ClientConfig;
 use crate::config::{self, UpstreamServer};
 use crate::lookups::{ForwardError, Forwarder, Target};
 use crate::metrics::{Histogram, ServerMetrics};
+use crate::tls::TlsError;
 
 /// After a failover, the first server is tried again this often.
 const RETRY_FIRST_EVERY: Duration = Duration::from_secs(60);
@@ -101,36 +102,48 @@ impl fmt::Debug for Upstream {
 impl Upstream {
     /// The configured servers, with TLS checked against the Mozilla roots
     /// (compiled in, so the binary needs no CA bundle).
-    #[must_use]
-    pub fn new(settings: &config::Upstream) -> Upstream {
+    ///
+    /// # Errors
+    ///
+    /// TLS cannot be set up.
+    pub fn new(settings: &config::Upstream) -> Result<Upstream, TlsError> {
         Upstream::with_roots(settings, crate::tls::public_roots())
     }
 
     /// The same, trusting `roots` (tests trust their own certificate).
-    #[must_use]
-    pub fn with_roots(settings: &config::Upstream, roots: rustls::RootCertStore) -> Upstream {
+    ///
+    /// # Errors
+    ///
+    /// TLS cannot be set up.
+    pub fn with_roots(
+        settings: &config::Upstream,
+        roots: rustls::RootCertStore,
+    ) -> Result<Upstream, TlsError> {
         Upstream::with_anchors(settings, roots, TrustAnchors::default())
     }
 
     /// The same, validating DNSSEC (if configured) from `anchors` instead of
     /// the root zone's keys (tests sign their own zone).
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// TLS cannot be set up.
     pub fn with_anchors(
         settings: &config::Upstream,
         roots: rustls::RootCertStore,
         anchors: TrustAnchors,
-    ) -> Upstream {
-        let failover = Arc::new(Failover::new(settings, roots));
+    ) -> Result<Upstream, TlsError> {
+        let failover = Arc::new(Failover::new(settings, roots)?);
         let validator = (settings.dnssec == config::Dnssec::Validate).then(|| {
             DnssecDnsHandle::with_trust_anchor(
                 FailoverHandle(Arc::clone(&failover)),
                 Arc::new(anchors),
             )
         });
-        Upstream {
+        Ok(Upstream {
             failover,
             validator,
-        }
+        })
     }
 
     /// The index of the server asked first.
@@ -147,22 +160,25 @@ impl Upstream {
 }
 
 impl Failover {
-    fn new(settings: &config::Upstream, roots: rustls::RootCertStore) -> Failover {
-        let tls = Arc::new(crate::tls::client_config(roots));
+    fn new(
+        settings: &config::Upstream,
+        roots: rustls::RootCertStore,
+    ) -> Result<Failover, TlsError> {
+        let tls = Arc::new(crate::tls::client_config(roots)?);
         let mut servers: Vec<Server> = settings
             .servers
             .iter()
             .map(|server| Server::new(server, &tls))
             .collect();
         number_same_names(&mut servers);
-        Failover {
+        Ok(Failover {
             servers,
             timeout: Duration::from_millis(settings.timeout_ms.into()),
             preferred: AtomicUsize::new(0),
             retry_first_at: AtomicU64::new(0),
             started: Instant::now(),
             provider: TokioRuntimeProvider::new(),
-        }
+        })
     }
 
     fn preferred(&self) -> usize {
