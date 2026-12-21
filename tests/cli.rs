@@ -113,12 +113,19 @@ fn healthcheck_fails_when_nothing_answers() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("unhealthy"));
 }
 
-/// A loopback port free for UDP and TCP a moment ago.
+/// A loopback port free for UDP and TCP a moment ago, and given out once.
+///
+/// Below the ports the system picks by itself: one of those could be taken
+/// again, by a socket of another test, before the server binds it.
 fn free_port() -> u16 {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let start = 20_000 + u16::try_from(std::process::id() % 10_000).unwrap();
     loop {
-        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = udp.local_addr().unwrap().port();
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        let port = start + NEXT.fetch_add(1, Ordering::Relaxed);
+        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
+            && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+        {
             return port;
         }
     }
@@ -458,4 +465,52 @@ fn healthcheck_without_an_address_asks_where_the_config_listens() {
         zinkhole(&["healthcheck"], Some(&config)).status.code(),
         Some(1)
     );
+}
+
+#[test]
+fn healthcheck_finds_a_server_that_does_not_answer_its_own_machine() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let config = write_config(
+        &dir,
+        &format!(
+            "[server]\nlisten = [\"0.0.0.0:{port}\"]\nallow_clients = [\"192.168.1.0/24\"]\n[upstream]\nservers = [\"127.0.0.1:9\"]\n"
+        ),
+    );
+    let server = spawn_serve(&config);
+    let healthy =
+        within_five_seconds(|| zinkhole(&["healthcheck"], Some(&config)).status.success());
+    stop(server);
+    assert!(healthy);
+}
+
+#[test]
+fn the_query_log_and_the_summary_are_written_at_any_level() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let config = write_config(
+        &dir,
+        &format!(
+            "[server]\nlisten = [\"127.0.0.1:{port}\"]\n[upstream]\nservers = [\"127.0.0.1:9\"]\n[log]\nlevel = \"error\"\nqueries = true\n"
+        ),
+    );
+    let server = spawn_serve(&config);
+    assert!(within_five_seconds(|| ask(port, "nas.lan.").is_some()));
+    signal(&server, "USR1");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let log = stop(server);
+    assert!(log.contains("name=nas.lan"), "{log}");
+    assert!(log.contains("queries since start"), "{log}");
+    assert!(!log.contains("answering DNS"), "nothing else: {log}");
+}
+
+/// The query log is off unless `log.queries` says otherwise.
+#[test]
+fn queries_are_not_logged_unless_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let server = spawn_serve(&serve_config(&dir, port));
+    assert!(within_five_seconds(|| ask(port, "nas.lan.").is_some()));
+    let log = stop(server);
+    assert!(!log.contains("nas.lan"), "{log}");
 }

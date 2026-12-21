@@ -232,6 +232,37 @@ async fn an_answer_whose_cname_points_at_a_blocked_name_is_blocked_also_from_the
     assert_eq!(response.answers.len(), 2);
 }
 
+/// A label may hold a dot; the names above it count all the same.
+#[tokio::test]
+async fn a_dot_within_a_label_hides_no_blocked_name() {
+    let r = resolver(
+        "[blocking]\nblock = [\"tracker.net\"]\n[local.records]\n\"nas.lan\" = \"192.168.1.10\"\n",
+        Scripted::AliasWithDot,
+    );
+    let (_, outcome) = ask(&r, "metrics.shop.example.", RecordType::A).await;
+    assert_eq!(outcome, Outcome::Blocked, "as an alias");
+    let (_, outcome) = ask(&r, "a\\.b.tracker.net.", RecordType::A).await;
+    assert_eq!(outcome, Outcome::Blocked, "asked for itself");
+    let (_, outcome) = ask(&r, "a\\.b.lan.", RecordType::A).await;
+    assert_eq!(outcome, Outcome::Private);
+}
+
+#[tokio::test]
+async fn the_reverse_name_of_a_local_record_exists_for_every_type() {
+    let r = resolver(
+        "[local.records]\n\"nas.lan\" = \"192.168.1.10\"\n",
+        Scripted::Fail,
+    );
+    for qtype in [RecordType::SOA, RecordType::A] {
+        let (response, outcome) = ask(&r, "10.1.168.192.in-addr.arpa.", qtype).await;
+        assert_eq!(outcome, Outcome::Local);
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+        assert!(response.answers.is_empty() && response.authorities.len() == 1);
+    }
+    let (response, _) = ask(&r, "10.1.168.192.in-addr.arpa.", RecordType::ANY).await;
+    assert_eq!(response.answers[0].record_type(), RecordType::PTR);
+}
+
 #[tokio::test]
 async fn without_an_upstream_answer_the_client_gets_servfail() {
     for (scripted, expected) in [

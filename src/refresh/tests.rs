@@ -190,6 +190,7 @@ fn a_load_that_could_not_start_waits_for_the_retry_delay() {
 struct Running {
     policy: Arc<Policy>,
     settings: watch::Sender<RefreshSettings>,
+    status: watch::Receiver<RefreshStatus>,
     shutdown: CancellationToken,
     task: JoinHandle<()>,
 }
@@ -203,18 +204,20 @@ fn start(lists: &[&std::path::Path], refresh_hours: u32) -> Running {
     let settings = config.policy_settings();
     let policy = Arc::new(Policy::new(&settings));
     let (sender, receiver) = watch::channel(RefreshSettings::of(&settings));
+    let (status, shown) = watch::channel(RefreshStatus::default());
     let shutdown = CancellationToken::new();
     let loader = Loader::with(rustls::RootCertStore::empty(), secs(5), 1 << 20).unwrap();
     let task = tokio::spawn(run(
         Arc::clone(&policy),
         loader,
         receiver,
-        Arc::new(metrics::State::default()),
+        status,
         shutdown.clone(),
     ));
     Running {
         policy,
         settings: sender,
+        status: shown,
         shutdown,
         task,
     }
@@ -241,8 +244,18 @@ async fn lists_load_at_start_and_again_every_interval() {
     let list = dir.path().join("ads.txt");
     std::fs::write(&list, "ads.example\n").unwrap();
     let running = start(&[&list], 1);
+    assert_eq!(*running.status.borrow(), RefreshStatus::default());
     settle().await;
     assert!(blocks(&running.policy, "ads.example"));
+    let status = *running.status.borrow();
+    let next = status
+        .next_load
+        .unwrap()
+        .duration_since(status.last_complete_load.unwrap());
+    assert!(
+        next.is_ok_and(|next| next.abs_diff(HOUR) < secs(5)),
+        "{status:?}"
+    );
 
     std::fs::write(&list, "tracker.example\n").unwrap();
     tokio::time::sleep(secs(3595)).await;
@@ -264,6 +277,8 @@ async fn a_missing_list_is_retried_and_changed_sources_load_at_once() {
     let running = start(&[&late], 24);
     settle().await;
     assert!(!running.policy.lists().is_complete());
+    let status = *running.status.borrow();
+    assert!(status.last_complete_load.is_none() && status.next_load.is_some());
 
     std::fs::write(&late, "ads.example\n").unwrap();
     tokio::time::sleep(secs(61)).await;

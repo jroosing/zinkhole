@@ -7,44 +7,34 @@ use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 
 use super::*;
-use crate::config::Config;
-use crate::policy::Policy;
-use crate::resolver::Transport;
-use crate::serve;
+use crate::config::Server;
 
 struct Running {
     address: SocketAddr,
-    resolver: Arc<Resolver<Upstream>>,
     shutdown: CancellationToken,
     task: JoinHandle<io::Result<()>>,
 }
 
 fn start(allow_clients: &str) -> Running {
-    let config = Config::parse(&format!(
-        "[server]\nallow_clients = [{allow_clients}]\n[upstream]\nservers = [\"127.0.0.1:9\"]\n[local.records]\n\"nas.lan\" = \"192.168.1.10\"\n"
-    ))
-    .unwrap();
-    let resolver = Arc::new(serve::resolver(
-        &config,
-        Arc::new(Policy::new(&config.policy_settings())),
-        Upstream::new(&config.upstream).unwrap(),
-    ));
-    let listeners = HttpListeners::bind(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]).unwrap();
+    let server: Server = toml::from_str(&format!("allow_clients = [{allow_clients}]")).unwrap();
+    let listeners =
+        HttpListeners::bind(&std::iter::once((Ipv4Addr::LOCALHOST, 0).into()).collect()).unwrap();
     let address = listeners.addresses()[0];
-    let router = metrics_router(MetricsSource {
-        resolver: Arc::clone(&resolver),
-        state: Arc::new(metrics::State::default()),
-    });
+    let router = Router::new().route(
+        "/metrics",
+        axum::routing::get(|Extension(Client(client)): Extension<Client>| async move {
+            format!("for {client}")
+        }),
+    );
     let shutdown = CancellationToken::new();
     let task = tokio::spawn(serve(
         listeners,
         router,
-        AllowedClients::of(&config.server),
+        AllowedClients::of(&server),
         shutdown.clone(),
     ));
     Running {
         address,
-        resolver,
         shutdown,
         task,
     }
@@ -65,48 +55,15 @@ fn request(method: &str, path: &str) -> String {
 }
 
 #[tokio::test]
-async fn get_metrics_shows_the_counters_in_prometheus_format() {
-    let running = start("\"127.0.0.0/8\"");
-    let mut query = hickory_proto::op::Message::query();
-    query.add_query(hickory_proto::op::Query::query(
-        hickory_proto::rr::Name::from_ascii("nas.lan.").unwrap(),
-        hickory_proto::rr::RecordType::A,
-    ));
-    let bytes = query.to_vec().unwrap();
-    running
-        .resolver
-        .handle(&bytes, Ipv4Addr::LOCALHOST.into(), Transport::Udp)
-        .await;
-
-    let response = exchange(running.address, &request("GET", "/metrics")).await;
-    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
-    assert!(
-        response.contains("content-type: text/plain; version=0.0.4; charset=utf-8\r\n"),
-        "{response}"
-    );
-    assert!(
-        response.contains("\nzinkhole_queries_total{outcome=\"local\"} 1\n"),
-        "{response}"
-    );
-    assert!(
-        response.contains("\nzinkhole_local_records 1\n"),
-        "{response}"
-    );
-    assert!(
-        response.contains("zinkhole_upstream_failures_total{server=\"127.0.0.1:9\"} 0"),
-        "{response}"
-    );
-    running.shutdown.cancel();
-    running.task.await.unwrap().unwrap();
-}
-
-#[tokio::test]
 async fn unknown_paths_are_404_and_other_methods_405() {
     let running = start("\"127.0.0.0/8\"");
     let response = exchange(running.address, &request("GET", "/nothing")).await;
     assert!(response.starts_with("HTTP/1.1 404 "), "{response}");
     let response = exchange(running.address, &request("POST", "/metrics")).await;
     assert!(response.starts_with("HTTP/1.1 405 "), "{response}");
+    let response = exchange(running.address, &request("GET", "/metrics")).await;
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert!(response.ends_with("\r\n\r\nfor 127.0.0.1"), "{response}");
     let response = exchange(running.address, &request("HEAD", "/metrics")).await;
     assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
     running.shutdown.cancel();

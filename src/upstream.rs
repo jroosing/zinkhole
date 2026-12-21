@@ -12,8 +12,14 @@
 //!   and reconnect included.
 //! - Servers are tried in the configured order, starting with the one that
 //!   answered last; after a failover, one query a minute tries the first
-//!   server again, which takes over once it answers. REFUSED counts as a
-//!   failure.
+//!   server again, which takes over once it answers.
+//! - What counts as an answer: NOERROR and NXDOMAIN. SERVFAIL is the server's
+//!   word that nobody has one, so no other server is asked (one that does not
+//!   validate would answer what this one rejects as forged). Every other code
+//!   (REFUSED, FORMERR, NOTIMP and so on) is about the server, not the name:
+//!   a failure, and the next server is asked.
+//! - A plain server that does not know EDNS is asked again without it
+//!   (RFC 6891).
 
 use std::cell::Cell;
 use std::fmt;
@@ -41,8 +47,9 @@ use rustls::ClientConfig;
 use url::Position;
 
 use crate::config::{self, UpstreamServer};
-use crate::lookups::{ForwardError, Forwarder, Target};
+use crate::lookups::{ForwardError, Forwarder};
 use crate::metrics::{Histogram, ServerMetrics};
+use crate::question::{Question, Target};
 use crate::tls::TlsError;
 
 /// After a failover, the first server is tried again this often.
@@ -59,8 +66,9 @@ enum ExchangeError {
     NoAnswer,
     #[error("an answer to another question")]
     WrongAnswer,
-    #[error("refused")]
-    Refused,
+    /// It will not or cannot handle the query.
+    #[error("answered {0}")]
+    Code(ResponseCode),
 }
 
 #[derive(Debug, Default)]
@@ -226,7 +234,7 @@ impl Failover {
                     if index != preferred {
                         self.prefer(index);
                     }
-                    return Ok(answer);
+                    return with_result(answer);
                 }
                 Err(error) => {
                     server.counters.failures.fetch_add(1, Ordering::Relaxed);
@@ -237,8 +245,7 @@ impl Failover {
         Err(ForwardError::NoAnswer)
     }
 
-    /// One server, within the timeout; REFUSED is a failure (misconfigured
-    /// or rate limiting: the next server may answer).
+    /// One server, within the timeout.
     async fn ask(&self, server: &Server, query: &Message) -> Result<Message, ExchangeError> {
         answered(
             self.timeout,
@@ -284,12 +291,13 @@ fn millis(duration: Duration) -> u64 {
 }
 
 impl Forwarder for Upstream {
-    async fn forward(&self, query: Message, target: Target) -> Result<Message, ForwardError> {
-        match target {
+    async fn forward(&self, question: &Question) -> Result<Message, ForwardError> {
+        let query = question.to_query();
+        match question.target {
             // A client that set CD checks signatures itself: it gets the
             // answer unchecked, as the upstream servers give it.
             Target::Upstream => match &self.validator {
-                Some(validator) if !query.metadata.checking_disabled => {
+                Some(validator) if !question.checking_disabled => {
                     // The answer and the DNSKEY and DS lookups behind it run
                     // one after another: together no longer than one full
                     // failover may take, so a permit is not held for long
@@ -309,11 +317,14 @@ impl Forwarder for Upstream {
             Target::Zone(address) => {
                 let failover = &self.failover;
                 let exchange =
-                    plain_exchange(address, &query, failover.timeout, &failover.provider);
-                answered(failover.timeout, exchange).await.map_err(|error| {
-                    tracing::debug!(%address, %error, "forwarded zone server failed");
-                    ForwardError::NoAnswer
-                })
+                    plain_exchange(address, &query, true, failover.timeout, &failover.provider);
+                match answered(failover.timeout, exchange).await {
+                    Ok(answer) => with_result(answer),
+                    Err(error) => {
+                        tracing::debug!(%address, %error, "forwarded zone server failed");
+                        Err(ForwardError::NoAnswer)
+                    }
+                }
             }
         }
     }
@@ -355,7 +366,7 @@ impl DnsHandle for FailoverHandle {
     }
 }
 
-/// The answer to `query`, checked: SERVFAIL-worthy if its signatures do not
+/// The answer to `query`, checked: bogus if its signatures do not
 /// hold; with AD set if every record in it is proven secure.
 async fn validated(
     validator: &DnssecDnsHandle<FailoverHandle>,
@@ -383,13 +394,11 @@ fn verdict(result: Result<DnsResponse, NetError>) -> Result<Message, ForwardErro
     match result {
         Ok(response) => judged(response.into_message()),
         // A negative answer whose denial of existence is not proven secure:
-        // bogus, or (as in an unsigned zone) simply not signed. A SERVFAIL
-        // from upstream proves nothing either way: it stays a SERVFAIL, as
-        // without validation.
+        // bogus, or (as in an unsigned zone) simply not signed.
         Err(NetError::Dns(DnsError::Nsec {
             response, proof, ..
         })) => {
-            if proof == Proof::Bogus && response.metadata.response_code != ResponseCode::ServFail {
+            if proof == Proof::Bogus {
                 return Err(ForwardError::Bogus);
             }
             let mut answer = response.into_message();
@@ -422,8 +431,8 @@ fn judged(mut answer: Message) -> Result<Message, ForwardError> {
     Ok(answer)
 }
 
-/// The answer `exchange` gives within `timeout`. REFUSED is no answer: the
-/// server will not resolve for us, another one may.
+/// The answer `exchange` gives within `timeout`, if the server did its part:
+/// it has the answer, or could not get one (SERVFAIL).
 async fn answered(
     timeout: Duration,
     exchange: impl Future<Output = Result<Message, ExchangeError>>,
@@ -431,8 +440,17 @@ async fn answered(
     let answer = tokio::time::timeout(timeout, exchange)
         .await
         .map_err(|_| ExchangeError::Timeout)??;
-    if answer.metadata.response_code == ResponseCode::Refused {
-        return Err(ExchangeError::Refused);
+    match answer.metadata.response_code {
+        ResponseCode::NoError | ResponseCode::NXDomain | ResponseCode::ServFail => Ok(answer),
+        code => Err(ExchangeError::Code(code)),
+    }
+}
+
+/// `answer`, unless the server could not get one (SERVFAIL: the name's own
+/// servers are down, say, or their answer is forged).
+fn with_result(answer: Message) -> Result<Message, ForwardError> {
+    if answer.metadata.response_code == ResponseCode::ServFail {
+        return Err(ForwardError::NoAnswer);
     }
     Ok(answer)
 }
@@ -550,7 +568,15 @@ impl Server {
         provider: &TokioRuntimeProvider,
     ) -> Result<Message, ExchangeError> {
         match &self.transport {
-            Transport::Plain(address) => plain_exchange(*address, query, timeout, provider).await,
+            Transport::Plain(address) => {
+                // Without EDNS there are no signatures: a query that wants
+                // them is better asked of another server.
+                let wants_signatures = query
+                    .edns
+                    .as_ref()
+                    .is_some_and(|edns| edns.flags().dnssec_ok);
+                plain_exchange(*address, query, !wants_signatures, timeout, provider).await
+            }
             Transport::Encrypted(encrypted) => encrypted.exchange(query, timeout, provider).await,
         }
     }
@@ -677,8 +703,30 @@ impl Drop for Unanswered<'_> {
     }
 }
 
-/// Plain DNS: UDP, then TCP if the answer was truncated.
+/// Plain DNS. A server that does not know EDNS (it says so with one of a few
+/// codes) is asked once more without it, if `edns_optional`.
 async fn plain_exchange(
+    address: SocketAddr,
+    query: &Message,
+    edns_optional: bool,
+    timeout: Duration,
+    provider: &TokioRuntimeProvider,
+) -> Result<Message, ExchangeError> {
+    let answer = udp_then_tcp(address, query, timeout, provider).await?;
+    let no_edns = matches!(
+        answer.metadata.response_code,
+        ResponseCode::FormErr | ResponseCode::NotImp | ResponseCode::BADVERS
+    );
+    if !(no_edns && edns_optional && query.edns.is_some()) {
+        return Ok(answer);
+    }
+    let mut query = query.clone();
+    query.edns = None;
+    udp_then_tcp(address, &query, timeout, provider).await
+}
+
+/// UDP, then TCP if the answer was truncated.
+async fn udp_then_tcp(
     address: SocketAddr,
     query: &Message,
     timeout: Duration,
@@ -695,7 +743,7 @@ async fn plain_exchange(
     checked(query, send(&tcp, query).await?)
 }
 
-/// Sends `query` as it is: its EDNS was already set by the Resolver.
+/// Sends `query` as it is, without what hickory would add by itself.
 async fn send(
     exchange: &DnsExchange<TokioRuntimeProvider>,
     query: &Message,

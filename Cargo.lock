@@ -2836,6 +2836,7 @@ dependencies = [
  "ipnet",
  "moka",
  "proptest",
+ "quinn-udp",
  "rcgen",
  "reqwest",
  "rustls",

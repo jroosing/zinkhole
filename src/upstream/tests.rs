@@ -1,10 +1,8 @@
 //! The upstream servers against stub servers on loopback: plain DNS and DNS
 //! over HTTPS, offline.
 
-use std::str::FromStr;
 use std::time::Duration;
 
-use hickory_proto::op::Query;
 use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{Name, RData, RecordType};
 
@@ -24,11 +22,12 @@ fn plain(stub: &PlainStub) -> String {
     format!("\"{}\"", stub.address)
 }
 
-fn query(name: &str) -> Message {
-    let mut query = Message::query();
-    query.metadata.recursion_desired = true;
-    query.add_query(Query::query(Name::from_str(name).unwrap(), RecordType::A));
-    query
+fn question(name: &str) -> Question {
+    crate::question::question(name, Target::Upstream)
+}
+
+fn zone_question(name: &str, server: SocketAddr) -> Question {
+    crate::question::question(name, Target::Zone(server))
 }
 
 fn first_a(answer: &Message) -> Option<std::net::Ipv4Addr> {
@@ -42,10 +41,7 @@ fn first_a(answer: &Message) -> Option<std::net::Ipv4Addr> {
 async fn a_plain_server_answers() {
     let stub = PlainStub::start(Behaviour::Answer).await;
     let upstream = Upstream::new(&settings(&[plain(&stub)], 1000)).unwrap();
-    let answer = upstream
-        .forward(query("example.com."), Target::Upstream)
-        .await
-        .unwrap();
+    let answer = upstream.forward(&question("example.com.")).await.unwrap();
     assert_eq!(first_a(&answer), Some(std::net::Ipv4Addr::new(1, 2, 3, 4)));
     let servers = upstream.server_metrics();
     assert_eq!(
@@ -58,10 +54,7 @@ async fn a_plain_server_answers() {
 async fn a_spoofed_answer_with_the_wrong_id_is_ignored() {
     let stub = PlainStub::start(Behaviour::SpoofFirst).await;
     let upstream = Upstream::new(&settings(&[plain(&stub)], 1000)).unwrap();
-    let answer = upstream
-        .forward(query("example.com."), Target::Upstream)
-        .await
-        .unwrap();
+    let answer = upstream.forward(&question("example.com.")).await.unwrap();
     assert_eq!(
         first_a(&answer),
         Some(std::net::Ipv4Addr::new(1, 2, 3, 4)),
@@ -73,10 +66,7 @@ async fn a_spoofed_answer_with_the_wrong_id_is_ignored() {
 async fn a_truncated_answer_is_fetched_again_over_tcp() {
     let stub = PlainStub::start(Behaviour::Truncate).await;
     let upstream = Upstream::new(&settings(&[plain(&stub)], 1000)).unwrap();
-    let answer = upstream
-        .forward(query("example.com."), Target::Upstream)
-        .await
-        .unwrap();
+    let answer = upstream.forward(&question("example.com.")).await.unwrap();
     assert!(!answer.metadata.truncation);
     assert_eq!(first_a(&answer), Some(std::net::Ipv4Addr::new(1, 2, 3, 4)));
     assert_eq!(stub.received(), 2, "once over UDP, once over TCP");
@@ -87,9 +77,7 @@ async fn an_answer_to_another_question_is_a_failure() {
     let stub = PlainStub::start(Behaviour::WrongQuestion).await;
     let upstream = Upstream::new(&settings(&[plain(&stub)], 300)).unwrap();
     assert_eq!(
-        upstream
-            .forward(query("example.com."), Target::Upstream)
-            .await,
+        upstream.forward(&question("example.com.")).await,
         Err(ForwardError::NoAnswer)
     );
 }
@@ -106,10 +94,7 @@ async fn refused_and_silent_servers_fail_over_to_the_next_which_is_then_preferre
     .unwrap();
 
     let started = Instant::now();
-    upstream
-        .forward(query("a.example."), Target::Upstream)
-        .await
-        .unwrap();
+    upstream.forward(&question("a.example.")).await.unwrap();
     assert!(
         started.elapsed() < Duration::from_millis(900),
         "the silent server gets one timeout, no more"
@@ -122,11 +107,73 @@ async fn refused_and_silent_servers_fail_over_to_the_next_which_is_then_preferre
     );
 
     // The server that answered last is asked first.
-    upstream
-        .forward(query("b.example."), Target::Upstream)
-        .await
-        .unwrap();
+    upstream.forward(&question("b.example.")).await.unwrap();
     assert_eq!((refusing.received(), good.received()), (1, 2));
+}
+
+/// FORMERR, NOTIMP and the like say something about the server, not about
+/// the name: another one may well answer.
+#[tokio::test]
+async fn a_server_that_cannot_handle_the_query_fails_over_to_the_next() {
+    let broken = PlainStub::start(Behaviour::FormErr).await;
+    let good = PlainStub::start(Behaviour::Answer).await;
+    let upstream = Upstream::new(&settings(&[plain(&broken), plain(&good)], 1000)).unwrap();
+    for edns in [false, true] {
+        upstream.failover.prefer(0);
+        let mut question = question("example.com.");
+        question.edns = edns;
+        let answer = upstream.forward(&question).await.unwrap();
+        assert!(first_a(&answer).is_some());
+        assert_eq!(upstream.preferred(), 1);
+    }
+    assert_eq!(upstream.server_metrics()[0].failures, 2);
+    // Alone, there is no answer: never its FORMERR.
+    let alone = Upstream::new(&settings(&[plain(&broken)], 1000)).unwrap();
+    assert_eq!(
+        alone.forward(&question("example.com.")).await,
+        Err(ForwardError::NoAnswer)
+    );
+}
+
+/// The server did its part: the name's own servers fail. Another one would
+/// find the same, or, if it does not validate, what this one rejects.
+#[tokio::test]
+async fn servfail_is_no_answer_and_no_other_server_is_asked() {
+    let failing = PlainStub::start(Behaviour::ServFail).await;
+    let good = PlainStub::start(Behaviour::Answer).await;
+    let upstream = Upstream::new(&settings(&[plain(&failing), plain(&good)], 1000)).unwrap();
+    for question in [
+        question("example.com."),
+        zone_question("example.com.", failing.address),
+    ] {
+        assert_eq!(
+            upstream.forward(&question).await,
+            Err(ForwardError::NoAnswer)
+        );
+    }
+    assert_eq!((upstream.preferred(), good.received()), (0, 0));
+    assert_eq!(upstream.server_metrics()[0].failures, 0);
+}
+
+#[tokio::test]
+async fn a_server_without_edns_is_asked_again_without_it() {
+    let old = PlainStub::start(Behaviour::NoEdns).await;
+    let good = PlainStub::start(Behaviour::Answer).await;
+    let upstream = Upstream::new(&settings(&[plain(&old), plain(&good)], 1000)).unwrap();
+    let mut asked = question("example.com.");
+    asked.edns = true;
+    upstream.forward(&asked).await.unwrap();
+    assert_eq!((old.received(), upstream.preferred()), (2, 0));
+
+    // It has no signatures for a client that wants them; another may.
+    asked.dnssec_ok = true;
+    upstream.forward(&asked).await.unwrap();
+    assert_eq!((old.received(), upstream.preferred()), (3, 1));
+
+    // A forwarded zone has no other server.
+    asked.target = Target::Zone(old.address);
+    upstream.forward(&asked).await.unwrap();
+    assert_eq!(old.received(), 5);
 }
 
 #[tokio::test]
@@ -134,26 +181,17 @@ async fn after_a_failover_the_first_server_is_tried_again_once_a_minute_and_take
     let first = PlainStub::start(Behaviour::Silent).await;
     let second = PlainStub::start(Behaviour::Answer).await;
     let upstream = Upstream::new(&settings(&[plain(&first), plain(&second)], 200)).unwrap();
-    upstream
-        .forward(query("a.example."), Target::Upstream)
-        .await
-        .unwrap();
+    upstream.forward(&question("a.example.")).await.unwrap();
     assert_eq!(upstream.preferred(), 1);
 
     // Within the minute the first server is left alone.
-    upstream
-        .forward(query("b.example."), Target::Upstream)
-        .await
-        .unwrap();
+    upstream.forward(&question("b.example.")).await.unwrap();
     assert_eq!(first.received(), 1);
 
     // The minute is over (moved forward instead of waited for); it answers now.
     first.set(Behaviour::Answer);
     upstream.failover.retry_first_at.store(0, Ordering::Relaxed);
-    upstream
-        .forward(query("c.example."), Target::Upstream)
-        .await
-        .unwrap();
+    upstream.forward(&question("c.example.")).await.unwrap();
     assert_eq!(first.received(), 2);
     assert_eq!(upstream.preferred(), 0);
 }
@@ -168,20 +206,14 @@ async fn the_retry_of_the_first_server_goes_straight_back_to_the_preferred_one()
         200,
     ))
     .unwrap();
-    upstream
-        .forward(query("a.example."), Target::Upstream)
-        .await
-        .unwrap();
+    upstream.forward(&question("a.example.")).await.unwrap();
     assert_eq!(upstream.preferred(), 2);
 
     // The minute is over: the first server is asked again, still silent,
     // and then the preferred one; the second is not asked a second time.
     upstream.failover.retry_first_at.store(0, Ordering::Relaxed);
     let started = Instant::now();
-    upstream
-        .forward(query("b.example."), Target::Upstream)
-        .await
-        .unwrap();
+    upstream.forward(&question("b.example.")).await.unwrap();
     assert_eq!((first.received(), second.received()), (2, 1));
     assert!(
         started.elapsed() < Duration::from_millis(390),
@@ -195,9 +227,7 @@ async fn when_every_server_fails_the_answer_is_all_servers_failed() {
     let refusing = PlainStub::start(Behaviour::Refuse).await;
     let upstream = Upstream::new(&settings(&[plain(&silent), plain(&refusing)], 200)).unwrap();
     assert_eq!(
-        upstream
-            .forward(query("example.com."), Target::Upstream)
-            .await,
+        upstream.forward(&question("example.com.")).await,
         Err(ForwardError::NoAnswer)
     );
 }
@@ -208,7 +238,7 @@ async fn a_forwarded_zone_server_is_asked_alone_and_not_counted() {
     let upstream_stub = PlainStub::start(Behaviour::Answer).await;
     let upstream = Upstream::new(&settings(&[plain(&upstream_stub)], 500)).unwrap();
     upstream
-        .forward(query("printer.lan."), Target::Zone(zone.address))
+        .forward(&zone_question("printer.lan.", zone.address))
         .await
         .unwrap();
     assert_eq!((zone.received(), upstream_stub.received()), (1, 0));
@@ -217,7 +247,7 @@ async fn a_forwarded_zone_server_is_asked_alone_and_not_counted() {
     zone.set(Behaviour::Refuse);
     assert_eq!(
         upstream
-            .forward(query("printer.lan."), Target::Zone(zone.address))
+            .forward(&zone_question("printer.lan.", zone.address))
             .await,
         Err(ForwardError::NoAnswer)
     );
@@ -234,21 +264,16 @@ async fn dns_over_https_answers_and_shares_one_connection() {
     let upstream = Arc::new(
         Upstream::with_roots(&settings(&[doh.config()], 2000), doh.roots.clone()).unwrap(),
     );
-    let answer = upstream
-        .forward(query("example.com."), Target::Upstream)
-        .await
-        .unwrap();
+    let answer = upstream.forward(&question("example.com.")).await.unwrap();
     assert_eq!(first_a(&answer), Some(std::net::Ipv4Addr::new(1, 2, 3, 4)));
 
     // Many queries at once go over the same HTTP/2 connection.
     let queries: Vec<_> = (0..20)
         .map(|i| {
             let upstream = Arc::clone(&upstream);
-            tokio::spawn(async move {
-                upstream
-                    .forward(query(&format!("n{i}.example.")), Target::Upstream)
-                    .await
-            })
+            tokio::spawn(
+                async move { upstream.forward(&question(&format!("n{i}.example."))).await },
+            )
         })
         .collect();
     for task in queries {
@@ -263,14 +288,9 @@ async fn a_closed_dns_over_https_connection_is_replaced_and_the_query_retried() 
     let doh = DohStub::start(Behaviour::Answer, true).await;
     let upstream =
         Upstream::with_roots(&settings(&[doh.config()], 2000), doh.roots.clone()).unwrap();
-    upstream
-        .forward(query("a.example."), Target::Upstream)
-        .await
-        .unwrap();
+    upstream.forward(&question("a.example.")).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await; // the server has closed it by now
-    let answer = upstream
-        .forward(query("b.example."), Target::Upstream)
-        .await;
+    let answer = upstream.forward(&question("b.example.")).await;
     assert!(answer.is_ok(), "{answer:?}");
     assert_eq!(doh.connections(), 2);
     assert_eq!(
@@ -289,7 +309,7 @@ async fn a_dns_over_https_connection_that_stalls_is_not_used_again() {
         Upstream::with_roots(&settings(&[doh.config()], 300), doh.roots.clone()).unwrap();
     for name in ["a.example.", "b.example.", "c.example."] {
         assert_eq!(
-            upstream.forward(query(name), Target::Upstream).await,
+            upstream.forward(&question(name)).await,
             Err(ForwardError::NoAnswer)
         );
     }
@@ -306,10 +326,7 @@ async fn an_http_error_from_a_dns_over_https_server_fails_over() {
     )
     .unwrap();
     let started = Instant::now();
-    upstream
-        .forward(query("example.com."), Target::Upstream)
-        .await
-        .unwrap();
+    upstream.forward(&question("example.com.")).await.unwrap();
     assert!(
         started.elapsed() < Duration::from_millis(500),
         "at once, not after the timeout"
@@ -324,9 +341,7 @@ async fn dns_over_https_fails_on_a_certificate_nobody_vouches_for() {
     // Only the public roots: the stub's own certificate is not among them.
     let upstream = Upstream::new(&settings(&[doh.config()], 1000)).unwrap();
     assert_eq!(
-        upstream
-            .forward(query("example.com."), Target::Upstream)
-            .await,
+        upstream.forward(&question("example.com.")).await,
         Err(ForwardError::NoAnswer)
     );
     assert_eq!(
@@ -345,10 +360,7 @@ async fn dns_over_https_and_plain_dns_fail_over_to_each_other() {
         doh.roots.clone(),
     )
     .unwrap();
-    upstream
-        .forward(query("example.com."), Target::Upstream)
-        .await
-        .unwrap();
+    upstream.forward(&question("example.com.")).await.unwrap();
     assert_eq!(upstream.preferred(), 1);
     let names: Vec<String> = upstream
         .server_metrics()
@@ -397,7 +409,7 @@ servers = [
 
 #[test]
 fn checked_rejects_answers_that_are_not_responses_to_the_question() {
-    let q = query("example.com.");
+    let q = question("example.com.").to_query();
     assert!(checked(&q, answer::response(&q, ResponseCode::NoError)).is_ok());
     let mut not_a_response = answer::response(&q, ResponseCode::NoError);
     not_a_response.metadata.message_type = MessageType::Query;
@@ -413,21 +425,16 @@ async fn dns_over_quic_answers_and_shares_one_connection() {
     let upstream = Arc::new(
         Upstream::with_roots(&settings(&[doq.config()], 2000), doq.roots.clone()).unwrap(),
     );
-    let answer = upstream
-        .forward(query("example.com."), Target::Upstream)
-        .await
-        .unwrap();
+    let answer = upstream.forward(&question("example.com.")).await.unwrap();
     assert_eq!(first_a(&answer), Some(std::net::Ipv4Addr::new(1, 2, 3, 4)));
 
     // Many queries at once, each on its own stream of one connection.
     let queries: Vec<_> = (0..20)
         .map(|i| {
             let upstream = Arc::clone(&upstream);
-            tokio::spawn(async move {
-                upstream
-                    .forward(query(&format!("n{i}.example.")), Target::Upstream)
-                    .await
-            })
+            tokio::spawn(
+                async move { upstream.forward(&question(&format!("n{i}.example."))).await },
+            )
         })
         .collect();
     for task in queries {
@@ -449,14 +456,9 @@ async fn a_closed_dns_over_quic_connection_is_replaced_and_the_query_retried() {
     let doq = DoqStub::start(Behaviour::Answer, true).await;
     let upstream =
         Upstream::with_roots(&settings(&[doq.config()], 2000), doq.roots.clone()).unwrap();
-    upstream
-        .forward(query("a.example."), Target::Upstream)
-        .await
-        .unwrap();
+    upstream.forward(&question("a.example.")).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await; // the server has closed it by now
-    let answer = upstream
-        .forward(query("b.example."), Target::Upstream)
-        .await;
+    let answer = upstream.forward(&question("b.example.")).await;
     assert!(answer.is_ok(), "{answer:?}");
     assert_eq!(doq.connections(), 2);
     assert_eq!(
@@ -472,10 +474,7 @@ async fn dns_over_quic_fails_on_a_certificate_nobody_vouches_for_and_fails_over(
     let fallback = PlainStub::start(Behaviour::Answer).await;
     // Only the public roots: the stub's own certificate is not among them.
     let upstream = Upstream::new(&settings(&[doq.config(), plain(&fallback)], 1000)).unwrap();
-    upstream
-        .forward(query("example.com."), Target::Upstream)
-        .await
-        .unwrap();
+    upstream.forward(&question("example.com.")).await.unwrap();
     assert_eq!(
         doq.received(),
         0,
@@ -490,9 +489,7 @@ async fn a_refusing_dns_over_quic_server_is_a_failure() {
     let upstream =
         Upstream::with_roots(&settings(&[doq.config()], 1000), doq.roots.clone()).unwrap();
     assert_eq!(
-        upstream
-            .forward(query("example.com."), Target::Upstream)
-            .await,
+        upstream.forward(&question("example.com.")).await,
         Err(ForwardError::NoAnswer)
     );
     assert_eq!(upstream.server_metrics()[0].failures, 1);
@@ -609,10 +606,7 @@ mod dnssec {
     #[tokio::test]
     async fn a_correctly_signed_answer_is_authenticated() {
         let (upstream, _stub) = upstream(config::Dnssec::Validate).await;
-        let answer = upstream
-            .forward(query("secure."), Target::Upstream)
-            .await
-            .unwrap();
+        let answer = upstream.forward(&question("secure.")).await.unwrap();
         assert_eq!(first_a(&answer), Some(std::net::Ipv4Addr::new(1, 2, 3, 4)));
         assert!(answer.metadata.authentic_data, "AD");
     }
@@ -621,7 +615,7 @@ mod dnssec {
     async fn a_forged_answer_is_bogus() {
         let (upstream, _stub) = upstream(config::Dnssec::Validate).await;
         assert_eq!(
-            upstream.forward(query("forged."), Target::Upstream).await,
+            upstream.forward(&question("forged.")).await,
             Err(ForwardError::Bogus)
         );
     }
@@ -629,37 +623,29 @@ mod dnssec {
     #[tokio::test]
     async fn checking_disabled_or_validation_off_passes_the_answer_on_unchecked() {
         let (validating, _stub) = upstream(config::Dnssec::Validate).await;
-        let mut unchecked = query("forged.");
-        unchecked.metadata.checking_disabled = true;
-        let answer = validating
-            .forward(unchecked, Target::Upstream)
-            .await
-            .unwrap();
+        let mut unchecked = question("forged.");
+        unchecked.checking_disabled = true;
+        let answer = validating.forward(&unchecked).await.unwrap();
         assert_eq!(first_a(&answer), Some(std::net::Ipv4Addr::new(6, 6, 6, 6)));
         assert!(!answer.metadata.authentic_data);
 
         let (passing, _stub) = upstream(config::Dnssec::Upstream).await;
-        let answer = passing
-            .forward(query("forged."), Target::Upstream)
-            .await
-            .unwrap();
+        let answer = passing.forward(&question("forged.")).await.unwrap();
         assert_eq!(first_a(&answer), Some(std::net::Ipv4Addr::new(6, 6, 6, 6)));
     }
 
     #[tokio::test]
-    async fn a_servfail_from_upstream_stays_a_servfail_not_bogus() {
+    async fn a_servfail_from_upstream_is_no_answer_not_bogus() {
         let stub = PlainStub::start(Behaviour::ServFail).await;
         let mut config = settings(&[plain(&stub)], 2000);
         config.dnssec = config::Dnssec::Validate;
         let upstream =
             Upstream::with_anchors(&config, rustls::RootCertStore::empty(), signed_root().0)
                 .unwrap();
-        let answer = upstream
-            .forward(query("secure."), Target::Upstream)
-            .await
-            .unwrap();
-        assert_eq!(answer.metadata.response_code, ResponseCode::ServFail);
-        assert!(!answer.metadata.authentic_data);
+        assert_eq!(
+            upstream.forward(&question("secure.")).await,
+            Err(ForwardError::NoAnswer)
+        );
     }
 
     #[tokio::test]
@@ -672,7 +658,7 @@ mod dnssec {
         let upstream =
             Upstream::with_anchors(&config, rustls::RootCertStore::empty(), anchors).unwrap();
         assert_eq!(
-            upstream.forward(query("secure."), Target::Upstream).await,
+            upstream.forward(&question("secure.")).await,
             Err(ForwardError::NoAnswer)
         );
     }
@@ -690,7 +676,7 @@ mod dnssec {
         let upstream =
             Upstream::with_anchors(&config, rustls::RootCertStore::empty(), anchors).unwrap();
         let started = Instant::now();
-        let answer = upstream.forward(query("secure."), Target::Upstream).await;
+        let answer = upstream.forward(&question("secure.")).await;
         assert_eq!(answer, Err(ForwardError::NoAnswer));
         assert!(
             started.elapsed() < Duration::from_millis(390),
@@ -710,10 +696,7 @@ mod dnssec {
         let (anchors, zone, denial) = signed_root_with_denial();
         let stub = PlainStub::serving_with_denial(zone, denial).await;
         let upstream = validating_upstream(&stub, anchors);
-        let answer = upstream
-            .forward(query("missing."), Target::Upstream)
-            .await
-            .unwrap();
+        let answer = upstream.forward(&question("missing.")).await.unwrap();
         assert_eq!(answer.metadata.response_code, ResponseCode::NXDomain);
         assert!(answer.metadata.authentic_data, "AD");
     }
@@ -725,7 +708,7 @@ mod dnssec {
         let stub = PlainStub::serving(zone).await;
         let upstream = validating_upstream(&stub, anchors);
         assert_eq!(
-            upstream.forward(query("missing."), Target::Upstream).await,
+            upstream.forward(&question("missing.")).await,
             Err(ForwardError::Bogus)
         );
     }
@@ -734,7 +717,7 @@ mod dnssec {
     async fn forwarded_zones_are_not_validated() {
         let (upstream, stub) = upstream(config::Dnssec::Validate).await;
         let answer = upstream
-            .forward(query("forged."), Target::Zone(stub.address))
+            .forward(&zone_question("forged.", stub.address))
             .await
             .unwrap();
         assert_eq!(first_a(&answer), Some(std::net::Ipv4Addr::new(6, 6, 6, 6)));

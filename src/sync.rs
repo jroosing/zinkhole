@@ -15,17 +15,21 @@
 //! - So an answer opens only for the request it was made for: a replayed or
 //!   altered answer is rejected, and the settings cannot be read on the way.
 //! - A replica keeps the last settings it accepted in a state file, sealed
-//!   under a key of its own, to start from when the origin is down.
+//!   under a key of its own, to start from when the origin is down. Which
+//!   settings it has seen, and which are not saved yet, the [`Replica`]
+//!   remembers itself.
 //!
 //! The `ETag` is a fingerprint keyed with the secret, so it says nothing about
 //! the settings.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::{self, Write as _};
+use std::net::IpAddr;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use arc_swap::ArcSwap;
@@ -43,10 +47,9 @@ use sha2::Sha256;
 use url::Url;
 
 use crate::client::{self, ClientError};
+use crate::clients::Client;
 use crate::config::{self, PolicySettings, Secret};
 use crate::hex;
-use crate::http::Client;
-use crate::metrics;
 
 pub const PATH: &str = "/sync";
 const NONCE_HEADER: &str = "x-zinkhole-nonce";
@@ -61,6 +64,9 @@ const MAX_TEXT: usize = config::MAX_FILE_SIZE;
 const OVERHEAD: usize = XNONCE_LEN + 1 + 16;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const STATE_FILE: &str = "synced-settings";
+/// Replicas an origin keeps track of; the one heard from longest ago makes
+/// room for a new one.
+const MAX_REPLICAS: usize = 64;
 
 const INFO_ANSWER: &[u8] = b"zinkhole sync answer v1";
 const INFO_REQUEST: &[u8] = b"zinkhole sync request v1";
@@ -207,7 +213,8 @@ struct Published {
 pub struct Origin {
     keys: Keys,
     published: ArcSwap<Published>,
-    metrics: Arc<metrics::State>,
+    /// When each replica last fetched the settings.
+    replicas: Mutex<BTreeMap<IpAddr, SystemTime>>,
 }
 
 impl Origin {
@@ -216,18 +223,38 @@ impl Origin {
     /// # Errors
     ///
     /// The settings cannot be written as TOML.
-    pub fn new(
-        secret: &Secret,
-        settings: &PolicySettings,
-        metrics: Arc<metrics::State>,
-    ) -> Result<Origin, PublishError> {
+    pub fn new(secret: &Secret, settings: &PolicySettings) -> Result<Origin, PublishError> {
         let keys = Keys::new(secret);
         let published = publication(&keys, settings)?;
         Ok(Origin {
             keys,
             published: ArcSwap::from_pointee(published),
-            metrics,
+            replicas: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// When each replica last fetched the settings.
+    #[must_use]
+    pub fn replicas(&self) -> BTreeMap<IpAddr, SystemTime> {
+        self.replicas
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The settings were served to `replica` at `at`.
+    fn fetched_by(&self, replica: IpAddr, at: SystemTime) {
+        let mut replicas = self.replicas.lock().unwrap_or_else(PoisonError::into_inner);
+        if replicas.len() >= MAX_REPLICAS && !replicas.contains_key(&replica) {
+            let oldest = replicas
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(ip, _)| *ip);
+            if let Some(oldest) = oldest {
+                replicas.remove(&oldest);
+            }
+        }
+        replicas.insert(replica, at);
     }
 
     /// Serves `settings` from now on.
@@ -342,7 +369,7 @@ async fn get_sync(
     let proof = headers.get(PROOF_HEADER).and_then(|v| v.to_str().ok());
     match origin.answer(nonce, if_none_match, proof) {
         Ok((etag, sealed)) => {
-            origin.metrics.fetched_by(client, SystemTime::now());
+            origin.fetched_by(client, SystemTime::now());
             let etag = HeaderValue::from_str(&etag).unwrap_or(HeaderValue::from_static("\"\""));
             (
                 [
@@ -394,13 +421,6 @@ impl From<reqwest::Error> for SyncError {
     }
 }
 
-/// What an origin answered.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Fetched {
-    Unchanged,
-    Changed(Synced),
-}
-
 /// Settings from the origin, as text, with their `ETag`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Synced {
@@ -419,13 +439,22 @@ pub enum StateError {
     Malformed,
 }
 
-/// Fetches the settings from the origin, and keeps them in the state file.
+/// Fetches the settings from the origin, and keeps the accepted ones in the
+/// state file.
 #[derive(Debug)]
 pub struct Replica {
     url: Url,
     keys: Keys,
     client: reqwest::Client,
     state_file: PathBuf,
+    /// The `ETag` of the settings last fetched, or started from: the origin
+    /// sends only others.
+    have: Option<String>,
+    /// Accepted settings that are not in the state file yet.
+    unsaved: Option<Synced>,
+    /// Whether the last attempt to save, or to see if that is possible, went
+    /// well; false before the first.
+    saves: bool,
 }
 
 impl Replica {
@@ -447,6 +476,9 @@ impl Replica {
             keys: Keys::new(secret),
             client,
             state_file: state_dir.join(STATE_FILE),
+            have: None,
+            unsaved: None,
+            saves: false,
         })
     }
 
@@ -455,13 +487,16 @@ impl Replica {
         &self.url
     }
 
-    /// Asks the origin for its settings, telling it the `ETag` we `have`.
+    /// The origin's settings, if they are others than those fetched last (or
+    /// started from). Every version is returned once, also if it turns out to
+    /// be of no use here.
     ///
     /// # Errors
     ///
     /// The origin cannot be reached, or its answer does not open or hold
     /// settings.
-    pub async fn fetch(&self, have: Option<&str>) -> Result<Fetched, SyncError> {
+    pub async fn fetch(&mut self) -> Result<Option<Synced>, SyncError> {
+        let have = self.have.as_deref();
         let mut nonce = [0u8; NONCE_LEN];
         getrandom::fill(&mut nonce).map_err(|e| SyncError::Http(e.to_string()))?;
         let mut request = self
@@ -491,7 +526,42 @@ impl Replica {
             }
             sealed.extend_from_slice(&chunk);
         }
-        opened(&self.keys, &nonce, have, etag, &sealed)
+        let fetched = opened(&self.keys, &nonce, have, etag, &sealed)?;
+        if let Some(synced) = &fetched {
+            self.have = Some(synced.etag.clone());
+        }
+        Ok(fetched)
+    }
+
+    /// The settings in the state file are the ones to go on from: fetch only
+    /// others.
+    pub fn start_from(&mut self, saved: &Synced) {
+        self.have = Some(saved.etag.clone());
+    }
+
+    /// These settings are in force: [`Replica::save`] them.
+    pub fn accept(&mut self, synced: Synced) {
+        self.unsaved = Some(synced);
+    }
+
+    /// Saves the accepted settings, if they are not saved yet. To be called
+    /// again until it works, for as long as that takes. With nothing to save,
+    /// and no attempt that worked before, it checks that saving is possible.
+    ///
+    /// # Errors
+    ///
+    /// The state file cannot be written.
+    pub fn save(&mut self) -> io::Result<()> {
+        let saved = match &self.unsaved {
+            Some(synced) => self.write_state(synced),
+            None if self.saves => return Ok(()),
+            None => self.check_state_dir(),
+        };
+        self.saves = saved.is_ok();
+        if self.saves {
+            self.unsaved = None;
+        }
+        saved
     }
 
     /// The settings in the state file; None if there is none.
@@ -516,11 +586,7 @@ impl Replica {
 
     /// Replaces the state file with `synced`, atomically, readable by the
     /// owner only.
-    ///
-    /// # Errors
-    ///
-    /// The file cannot be written.
-    pub fn save_state(&self, synced: &Synced) -> io::Result<()> {
+    fn write_state(&self, synced: &Synced) -> io::Result<()> {
         let plain = [synced.etag.as_bytes(), b"\n", synced.text.as_bytes()].concat();
         let sealed = seal(&self.keys.state(), AD_STATE, &plain)?;
         let partial = self.state_file.with_extension("partial");
@@ -542,11 +608,7 @@ impl Replica {
 
     /// Creates the state directory if missing, and checks a file can be
     /// written there.
-    ///
-    /// # Errors
-    ///
-    /// The directory cannot be created or written to.
-    pub fn check_state_dir(&self) -> io::Result<()> {
+    fn check_state_dir(&self) -> io::Result<()> {
         let dir = self.state_file.parent().unwrap_or(Path::new("."));
         fs::create_dir_all(dir)?;
         let probe = self.state_file.with_extension("probe");
@@ -561,7 +623,8 @@ impl Replica {
 }
 
 /// What the sealed answer to the request with `nonce` says, to a replica
-/// that has the settings with the `ETag` `have`.
+/// that has the settings with the `ETag` `have`: other settings, or None if
+/// they are unchanged.
 ///
 /// The request is not sealed, so "unchanged" counts only for the `ETag`
 /// the replica really has: an altered `If-None-Match` must not keep it on
@@ -572,14 +635,14 @@ fn opened(
     have: Option<&str>,
     etag: String,
     sealed: &[u8],
-) -> Result<Fetched, SyncError> {
+) -> Result<Option<Synced>, SyncError> {
     let payload = open(&keys.answer(nonce), &answer_ad(&etag), sealed)?;
     match payload.split_first() {
-        Some((&UNCHANGED, [])) if have == Some(etag.as_str()) => Ok(Fetched::Unchanged),
+        Some((&UNCHANGED, [])) if have == Some(etag.as_str()) => Ok(None),
         Some((&UNCHANGED, [])) => Err(SyncError::NotOurs),
         Some((&SETTINGS, text)) => {
             let text = String::from_utf8(text.to_vec()).map_err(|_| SyncError::Malformed)?;
-            Ok(Fetched::Changed(Synced { etag, text }))
+            Ok(Some(Synced { etag, text }))
         }
         _ => Err(SyncError::Malformed),
     }

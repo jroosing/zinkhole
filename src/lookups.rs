@@ -12,39 +12,21 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::net::SocketAddr;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use hickory_proto::op::{Message, ResponseCode};
+use hickory_proto::op::Message;
 use tokio::sync::{Semaphore, watch};
 
-use crate::answer;
-use crate::cache::{Cache, Key};
+use crate::cache::Cache;
 use crate::config::Config;
-
-/// Where a query that zinkhole cannot answer itself goes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Target {
-    /// The upstream servers, with failover.
-    Upstream,
-    /// A forwarded zone's server (plain DNS), alone.
-    Zone(SocketAddr),
-}
-
-impl Target {
-    /// The forwarded zone's server, if it is one.
-    fn zone(self) -> Option<SocketAddr> {
-        match self {
-            Target::Upstream => None,
-            Target::Zone(server) => Some(server),
-        }
-    }
-}
+use crate::question::Question;
 
 /// Why there is no answer to forward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ForwardError {
+    /// No server answered, or the one that did could not get an answer
+    /// either (SERVFAIL).
     #[error("no server answered")]
     NoAnswer,
     /// An answer came, but its DNSSEC signatures do not hold.
@@ -54,13 +36,14 @@ pub enum ForwardError {
 
 /// Asks servers for the answers zinkhole does not have.
 pub trait Forwarder: Send + Sync {
-    /// The answer of `target` to `query`, which holds the client's question,
-    /// its RD and CD flags, and EDNS without options. Implementations make
-    /// sure the answer is to exactly this question.
+    /// The answer of the question's target. Ok only with something to tell
+    /// the client: the name's records, or that there are none (NOERROR or
+    /// NXDOMAIN), to exactly this question. Every other answer a server may
+    /// give is a failure, and which of those are worth asking another server
+    /// about is the implementation's to know.
     fn forward(
         &self,
-        query: Message,
-        target: Target,
+        question: &Question,
     ) -> impl Future<Output = Result<Message, ForwardError>> + Send;
 }
 
@@ -95,7 +78,7 @@ type Fetched = Result<Message, ForwardError>;
 
 /// The upstream lookups under way, by question: queries for one of these
 /// wait for its answer.
-type Pending = Mutex<HashMap<Key, watch::Receiver<Option<Fetched>>>>;
+type Pending = Mutex<HashMap<Question, watch::Receiver<Option<Fetched>>>>;
 
 /// The cache and the upstream servers behind it.
 #[derive(Debug)]
@@ -109,7 +92,7 @@ pub struct Lookups<F> {
     /// Queries that wait for one of those, of [`MAX_WAITING`].
     waiting: Semaphore,
     /// Questions whose last lookup failed, for [`FAILURE_TTL`].
-    failures: moka::sync::Cache<Key, ForwardError>,
+    failures: moka::sync::Cache<Question, ForwardError>,
 }
 
 impl<F: Forwarder> Lookups<F> {
@@ -143,29 +126,26 @@ impl<F: Forwarder> Lookups<F> {
         self.cache.entry_count()
     }
 
-    /// What `target` answers to the question in `query`, or answered before.
-    /// Aliases are the caller's to check, on every answer: the cache has them
-    /// as they came.
-    pub async fn find(&self, query: &Message, target: Target) -> Found {
-        let Some(key) = Key::of(query, target.zone()) else {
-            return Found::Nothing;
-        };
-        if let Some(cached) = self.cache.lookup(&key, Instant::now()) {
+    /// What the question's target answers, or answered before. Aliases are
+    /// the caller's to check, on every answer: the cache has them as they
+    /// came.
+    pub async fn find(&self, question: &Question) -> Found {
+        if let Some(cached) = self.cache.lookup(question, Instant::now()) {
             return Found::Cached(cached);
         }
         // Boxed: what asking upstream needs to keep across its awaits would
         // otherwise make every query's task larger, cache hits included.
-        Box::pin(self.ask(query, target, key)).await
+        Box::pin(self.ask(question)).await
     }
 
-    /// A miss: the answer of `target`, shared with the other queries for
-    /// `key` meanwhile, else a stale answer.
-    async fn ask(&self, query: &Message, target: Target, key: Key) -> Found {
+    /// A miss: the target's answer, shared with the other queries for it
+    /// meanwhile, else a stale answer.
+    async fn ask(&self, question: &Question) -> Found {
         // Failed a moment ago: asking again so soon would most likely fail
         // too, and adds to the load that made it fail.
-        let fetched = match self.failures.get(&key) {
+        let fetched = match self.failures.get(question) {
             Some(failure) => Err(failure),
-            None => match self.lookup(&key) {
+            None => match self.lookup(question) {
                 // Asked already: its answer is this query's too.
                 Lookup::Join(mut answer, _place) => match answer.wait_for(Option::is_some).await {
                     Ok(fetched) => fetched.clone().unwrap_or(Err(ForwardError::NoAnswer)),
@@ -173,7 +153,7 @@ impl<F: Forwarder> Lookups<F> {
                     Err(_) => Err(ForwardError::NoAnswer),
                 },
                 Lookup::Lead(lead) => {
-                    let fetched = self.fetch(query, target, &key).await;
+                    let fetched = self.fetch(question).await;
                     lead.done(&fetched);
                     fetched
                 }
@@ -189,7 +169,7 @@ impl<F: Forwarder> Lookups<F> {
             // One that expired less than `serve_stale_hours` ago (RFC 8767).
             Err(ForwardError::NoAnswer) => self
                 .cache
-                .lookup_stale(&key, Instant::now())
+                .lookup_stale(question, Instant::now())
                 .map_or(Found::Nothing, Found::Cached),
             // Forged or broken: never cached, and no stale answer stands in
             // for it either (the name may be under attack right now).
@@ -197,10 +177,10 @@ impl<F: Forwarder> Lookups<F> {
         }
     }
 
-    /// Who asks upstream for `key`: this query, or the one already asking.
-    fn lookup(&self, key: &Key) -> Lookup<'_> {
+    /// Who asks upstream: this query, or the one already asking.
+    fn lookup(&self, question: &Question) -> Lookup<'_> {
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(answer) = pending.get(key) {
+        if let Some(answer) = pending.get(question) {
             return match self.waiting.try_acquire() {
                 Ok(place) => Lookup::Join(answer.clone(), place),
                 Err(_) => Lookup::Busy,
@@ -210,30 +190,22 @@ impl<F: Forwarder> Lookups<F> {
             return Lookup::Busy;
         };
         let (answer, waiting) = watch::channel(None);
-        pending.insert(key.clone(), waiting);
+        pending.insert(question.clone(), waiting);
         Lookup::Lead(Lead {
             pending: &self.pending,
-            key: key.clone(),
+            question: question.clone(),
             answer,
             _permit: permit,
         })
     }
 
-    /// Asks `target`, and keeps what it answers: an answer in the cache, a
+    /// Asks the target, and keeps what it answers: an answer in the cache, a
     /// failure for [`FAILURE_TTL`].
-    async fn fetch(&self, query: &Message, target: Target, key: &Key) -> Fetched {
-        let fetched = match self.forwarder.forward(upstream_query(query), target).await {
-            // The upstream server could not get an answer either (its
-            // authoritative servers are down, say): as good as none, so a
-            // stale answer helps (RFC 8767), and it counts as failed.
-            Ok(fresh) if fresh.metadata.response_code == ResponseCode::ServFail => {
-                Err(ForwardError::NoAnswer)
-            }
-            fetched => fetched,
-        };
+    async fn fetch(&self, question: &Question) -> Fetched {
+        let fetched = self.forwarder.forward(question).await;
         match &fetched {
-            Ok(fresh) => self.cache.store(key.clone(), fresh, Instant::now()),
-            Err(failure) => self.failures.insert(key.clone(), *failure),
+            Ok(fresh) => self.cache.store(question.clone(), fresh, Instant::now()),
+            Err(failure) => self.failures.insert(question.clone(), *failure),
         }
         fetched
     }
@@ -260,7 +232,7 @@ enum Lookup<'a> {
 /// failed.
 struct Lead<'a> {
     pending: &'a Pending,
-    key: Key,
+    question: Question,
     answer: watch::Sender<Option<Fetched>>,
     _permit: tokio::sync::SemaphorePermit<'a>,
 }
@@ -277,28 +249,8 @@ impl Drop for Lead<'_> {
         self.pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.key);
+            .remove(&self.question);
     }
-}
-
-/// What is sent upstream: the client's question and CD, and a fresh OPT
-/// record (if the client sent one) without options, so client cookies and
-/// client subnet never leave the network, and answers are safe to share
-/// between clients through the cache. Always RD (zinkhole is a forwarder:
-/// a client's RD=0 would fetch a referral for everyone) and AD (so the
-/// answer says whether the upstream validated it; `answer::for_client`
-/// decides per client whether to show that).
-fn upstream_query(query: &Message) -> Message {
-    let mut upstream = Message::query();
-    upstream.metadata.recursion_desired = true;
-    upstream.metadata.checking_disabled = query.metadata.checking_disabled;
-    upstream.metadata.authentic_data = true;
-    upstream.queries.clone_from(&query.queries);
-    upstream.edns = query
-        .edns
-        .as_ref()
-        .map(|edns| answer::fresh_edns(edns.flags().dnssec_ok));
-    upstream
 }
 
 #[cfg(test)]

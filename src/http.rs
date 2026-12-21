@@ -1,4 +1,5 @@
-//! The HTTP port (ADR-0001): `GET /metrics`, and `GET /sync` on an origin.
+//! The HTTP port (ADR-0001): lets clients in, and serves them the routes it
+//! is given ([`crate::scrape`], and [`crate::sync`] on an origin).
 //!
 //! Only clients in `server.allow_clients` are served; others have their
 //! connection closed on arrival, as on the DNS port. A request head must
@@ -7,14 +8,10 @@
 //! them from one client address. Unknown paths are 404, other methods 405.
 
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::State;
-use axum::http::header;
-use axum::response::IntoResponse;
-use axum::routing::get;
 use axum::{Extension, Router};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
@@ -22,11 +19,9 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::clients::AllowedClients;
+use crate::addresses::ListenAddresses;
+use crate::clients::{AllowedClients, Client};
 use crate::listen::{self, Admitted, BindError, Limits, Unbound};
-use crate::metrics::{self, Snapshot};
-use crate::resolver::Resolver;
-use crate::upstream::Upstream;
 
 /// For the request head, from the connection's start.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(2);
@@ -37,49 +32,6 @@ const CONNECTIONS: usize = 16;
 /// Of those, the most one client address may hold: one client cannot keep
 /// the replicas and the monitoring system out.
 const PER_CLIENT: usize = 4;
-
-/// The client of a request, as allowed: an extension on every request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Client(pub IpAddr);
-
-/// What `GET /metrics` shows.
-#[derive(Debug, Clone)]
-pub struct MetricsSource {
-    pub resolver: Arc<Resolver<Upstream>>,
-    pub state: Arc<metrics::State>,
-}
-
-impl MetricsSource {
-    #[must_use]
-    pub fn render(&self) -> String {
-        let policy = self.resolver.policy();
-        metrics::render(&Snapshot {
-            queries: self.resolver.queries(),
-            upstream: self.resolver.lookups().forwarder().server_metrics(),
-            counts: policy.counts(),
-            cache_entries: self.resolver.lookups().cache_entries(),
-            lists: policy.lists(),
-            state: &self.state,
-        })
-    }
-}
-
-/// `GET /metrics`.
-pub fn metrics_router(source: MetricsSource) -> Router {
-    Router::new()
-        .route("/metrics", get(get_metrics))
-        .with_state(source)
-}
-
-async fn get_metrics(State(source): State<MetricsSource>) -> impl IntoResponse {
-    (
-        [(
-            header::CONTENT_TYPE,
-            "text/plain; version=0.0.4; charset=utf-8",
-        )],
-        source.render(),
-    )
-}
 
 /// Bound listeners, not yet served.
 #[derive(Debug)]
@@ -94,9 +46,9 @@ impl HttpListeners {
     /// # Errors
     ///
     /// An address cannot be bound, or none is left.
-    pub fn bind(addresses: &[SocketAddr]) -> Result<HttpListeners, BindError> {
-        let listeners = listen::bind_each(addresses, |address, ipv6_only| {
-            listen::bind_tcp(address, ipv6_only).map_err(|why| Unbound::new(address, "http", why))
+    pub fn bind(addresses: &ListenAddresses) -> Result<HttpListeners, BindError> {
+        let listeners = listen::bind_each(addresses, |listen| {
+            listen::bind_tcp(listen).map_err(|why| Unbound::new(listen.address, "http", why))
         })?;
         Ok(HttpListeners { listeners })
     }

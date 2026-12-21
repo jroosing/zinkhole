@@ -40,7 +40,7 @@ fn sample_lists() -> Arc<Lists> {
     Arc::new(Lists::from_texts(&sources, &[Some("ads.example"), None]))
 }
 
-fn render_sample(state: &State) -> String {
+fn render_sample(refresh: RefreshStatus, sync: SyncStatus) -> String {
     let queries = Queries::default();
     queries.record(Outcome::Blocked);
     queries.record(Outcome::Blocked);
@@ -48,6 +48,7 @@ fn render_sample(state: &State) -> String {
     histogram.record(Duration::from_millis(20));
     histogram.record(Duration::from_secs(9));
     render(&Snapshot {
+        started: UNIX_EPOCH,
         queries: &queries,
         upstream: vec![
             ServerMetrics {
@@ -70,15 +71,18 @@ fn render_sample(state: &State) -> String {
         },
         cache_entries: 7,
         lists: sample_lists(),
-        state,
+        refresh,
+        sync,
     })
 }
 
 #[test]
 fn the_exposition_holds_every_metric() {
-    let state = State::default();
-    state.complete_load(UNIX_EPOCH + Duration::from_secs(1_700_000_000));
-    let text = render_sample(&state);
+    let refresh = RefreshStatus {
+        last_complete_load: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+        next_load: None,
+    };
+    let text = render_sample(refresh, SyncStatus::Alone);
     let quad9 = r#"server="https://dns.quad9.net (9.9.9.9)""#;
     for line in [
         format!(
@@ -121,6 +125,44 @@ fn the_exposition_holds_every_metric() {
     assert!(!text.contains("pw@") && !text.contains("key=1"));
 }
 
+fn sample_origin() -> SyncStatus {
+    let at = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    SyncStatus::Origin(BTreeMap::from([(IpAddr::from([10, 0, 0, 2]), at)]))
+}
+
+fn sample_replica() -> SyncStatus {
+    SyncStatus::Replica(ReplicaStatus {
+        last_sync: None,
+        failures_in_a_row: 2,
+        rejected: true,
+        saved: false,
+    })
+}
+
+#[test]
+fn syncing_is_shown_by_role() {
+    let render = |sync| render_sample(RefreshStatus::default(), sync);
+    assert!(!render(SyncStatus::Alone).contains("zinkhole_sync"));
+
+    let origin = render(sample_origin());
+    let fetched = "zinkhole_sync_replica_last_fetch_timestamp_seconds{replica=\"10.0.0.2\"}";
+    assert!(
+        origin.contains(&format!("{fetched} 1700000000\n")),
+        "{origin}"
+    );
+
+    let replica = render(sample_replica());
+    for line in [
+        "zinkhole_sync_failures_in_a_row 2",
+        "zinkhole_sync_rejected 1",
+        "zinkhole_sync_state_file_ok 0",
+    ] {
+        assert!(replica.lines().any(|l| l == line), "{line} in\n{replica}");
+    }
+    // Never synced: no sample rather than a fake time.
+    assert!(!replica.contains("\nzinkhole_sync_last_success"));
+}
+
 #[test]
 fn no_two_samples_share_a_series() {
     // Two list URLs that differ only in their (hidden) query.
@@ -135,12 +177,14 @@ fn no_two_samples_share_a_series() {
     };
     let queries = Queries::default();
     let text = render(&Snapshot {
+        started: UNIX_EPOCH,
         queries: &queries,
         upstream: Vec::new(),
         counts: Counts::default(),
         cache_entries: 0,
         lists: Arc::new(Lists::from_texts(&sources, &[Some(""); 3])),
-        state: &State::default(),
+        refresh: RefreshStatus::default(),
+        sync: SyncStatus::Alone,
     });
     let series: Vec<&str> = text
         .lines()
@@ -155,7 +199,12 @@ fn no_two_samples_share_a_series() {
 
 #[test]
 fn every_sample_belongs_to_a_declared_family_once() {
-    let text = render_sample(&State::default());
+    for sync in [SyncStatus::Alone, sample_origin(), sample_replica()] {
+        check_families(&render_sample(RefreshStatus::default(), sync));
+    }
+}
+
+fn check_families(text: &str) {
     let mut families = Vec::new();
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("# TYPE ") {

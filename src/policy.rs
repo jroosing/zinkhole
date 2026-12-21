@@ -31,7 +31,9 @@ const FIREFOX_DOH_CANARY: &str = "use-application-dns.net";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     /// A local record: its addresses (both families; the answer takes the
-    /// ones the question asks for).
+    /// ones the question asks for). None for the reverse name of a local
+    /// record's address, when asked for something else than its PTR record:
+    /// the name exists, with nothing of that type.
     Local {
         addresses: Arc<[IpAddr]>,
         ttl: u32,
@@ -130,12 +132,14 @@ impl Policy {
                 ttl: settings.local_ttl,
             };
         }
-        if qtype == RecordType::PTR
-            && let Some(host) = settings.local.reverse_lookup(name)
-        {
-            return Decision::Reverse {
-                host,
-                ttl: settings.local_ttl,
+        if let Some(host) = settings.local.reverse_lookup(name) {
+            let ttl = settings.local_ttl;
+            return match qtype {
+                RecordType::PTR | RecordType::ANY => Decision::Reverse { host, ttl },
+                _ => Decision::Local {
+                    addresses: Arc::default(),
+                    ttl,
+                },
             };
         }
         // Firefox asks for this name to learn whether it may use its own DNS
@@ -307,14 +311,24 @@ mod tests {
     #[test]
     fn a_ptr_query_for_a_local_address_decides_reverse() {
         let policy = policy("[local.records]\n\"nas.lan\" = \"192.168.1.10\"\n");
-        let reverse = policy.decide(&name("10.1.168.192.in-addr.arpa"), RecordType::PTR);
-        assert!(
-            matches!(&reverse, Decision::Reverse { host, ttl: 300 } if &**host == "nas.lan"),
-            "{reverse:?}"
-        );
-        // Only PTR queries get a reverse answer; others fall through to private.
+        for qtype in [RecordType::PTR, RecordType::ANY] {
+            let reverse = policy.decide(&name("10.1.168.192.in-addr.arpa"), qtype);
+            assert!(
+                matches!(&reverse, Decision::Reverse { host, ttl: 300 } if &**host == "nas.lan"),
+                "{reverse:?}"
+            );
+        }
+        // The name exists: other types get an empty answer, not NXDOMAIN,
+        // which would deny the PTR record too.
+        for qtype in [RecordType::A, RecordType::SOA] {
+            let empty = policy.decide(&name("10.1.168.192.in-addr.arpa"), qtype);
+            assert!(
+                matches!(&empty, Decision::Local { addresses, ttl: 300 } if addresses.is_empty()),
+                "{empty:?}"
+            );
+        }
         assert_eq!(
-            policy.decide(&name("10.1.168.192.in-addr.arpa"), RecordType::A),
+            policy.decide(&name("11.1.168.192.in-addr.arpa"), RecordType::A),
             Decision::Private { ttl: 300 }
         );
     }

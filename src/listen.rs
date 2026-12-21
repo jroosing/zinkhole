@@ -1,10 +1,11 @@
 //! What the DNS and the HTTP listeners share: binding their addresses, and
 //! letting connections in.
 //!
-//! - An IPv6 address that shares its port with an IPv4 one is IPv6-only, so
-//!   both can be bound; alone, `[::]` also takes IPv4, and those clients are
-//!   seen by their IPv4 address. Where IPv6 is unavailable, as in some
-//!   containers, IPv6 addresses are skipped with a warning.
+//! - What an address takes is up to [`crate::addresses`]; an IPv4 client of
+//!   an IPv6 socket is seen by its IPv4 address. Where IPv6 is unavailable,
+//!   as in some containers, IPv6 addresses are skipped with a warning.
+//! - An IPv6 address the machine does not have yet, as is common while it
+//!   starts, is listened on all the same (on Linux), for when it does.
 //! - A connection from a client that is not allowed is closed at once, so
 //!   such a client never holds one; so is a connection beyond the
 //!   listener's [`Limits`]: so many at once, and so many of those from one
@@ -21,6 +22,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
+use crate::addresses::{ListenAddress, ListenAddresses};
 use crate::clients::{self, AllowedClients};
 
 /// Pause after a failed receive or accept (such as too many open files), so
@@ -85,21 +87,21 @@ impl Unbound {
 }
 
 /// What `bind` makes of each of `addresses`, skipping IPv6 addresses where
-/// IPv6 is unavailable. `bind` is told whether its address must be
-/// IPv6-only.
+/// IPv6 is unavailable.
 ///
 /// # Errors
 ///
 /// An address cannot be bound, or none is left.
 pub(crate) fn bind_each<T>(
-    addresses: &[SocketAddr],
-    mut bind: impl FnMut(SocketAddr, bool) -> Result<T, Unbound>,
+    addresses: &ListenAddresses,
+    mut bind: impl FnMut(ListenAddress) -> Result<T, Unbound>,
 ) -> Result<Vec<T>, BindError> {
-    let mut bound = Vec::with_capacity(addresses.len());
-    for &address in addresses {
-        match bind(address, ipv6_only(address, addresses)) {
+    let mut bound = Vec::new();
+    for listen in addresses.iter() {
+        match bind(listen) {
             Ok(listener) => bound.push(listener),
             Err(Unbound::NoIpv6(error)) => {
+                let address = listen.address;
                 tracing::warn!(%address, %error, "IPv6 is unavailable, not listening here");
             }
             Err(Unbound::Failed(error)) => return Err(error),
@@ -111,37 +113,23 @@ pub(crate) fn bind_each<T>(
     Ok(bound)
 }
 
-/// True if the IPv6 `address` must be IPv6-only: an IPv4 address in `all`
-/// shares its port.
-fn ipv6_only(address: SocketAddr, all: &[SocketAddr]) -> bool {
-    address.is_ipv6()
-        && all
-            .iter()
-            .any(|other| other.is_ipv4() && other.port() == address.port())
+/// A UDP socket on this address.
+pub(crate) fn bind_udp(listen: ListenAddress) -> Result<std::net::UdpSocket, Unavailable> {
+    bind(listen, Type::DGRAM).map(Into::into)
 }
 
-/// A UDP socket on `address`.
-pub(crate) fn bind_udp(
-    address: SocketAddr,
-    ipv6_only: bool,
-) -> Result<std::net::UdpSocket, Unavailable> {
-    bind(address, Type::DGRAM, ipv6_only).map(Into::into)
-}
-
-/// A TCP listener on `address`.
-pub(crate) fn bind_tcp(
-    address: SocketAddr,
-    ipv6_only: bool,
-) -> Result<std::net::TcpListener, Unavailable> {
-    let socket = bind(address, Type::STREAM, ipv6_only)?;
+/// A TCP listener on this address.
+pub(crate) fn bind_tcp(listen: ListenAddress) -> Result<std::net::TcpListener, Unavailable> {
+    let socket = bind(listen, Type::STREAM)?;
     socket.listen(1024).map_err(Unavailable::Other)?;
     Ok(socket.into())
 }
 
-/// A non-blocking socket bound to `address`.
-fn bind(address: SocketAddr, kind: Type, ipv6_only: bool) -> Result<Socket, Unavailable> {
+/// A non-blocking socket bound to this address.
+fn bind(listen: ListenAddress, kind: Type) -> Result<Socket, Unavailable> {
+    let address = listen.address;
     // Creating an IPv6 socket fails only without IPv6; binding fails with
-    // AddrNotAvailable when IPv6 exists but has no address to bind.
+    // AddrNotAvailable when IPv6 exists but not this address.
     let socket =
         Socket::new(Domain::for_address(address), kind, None).map_err(|error| match address {
             SocketAddr::V6(_) => Unavailable::Ipv6(error),
@@ -149,7 +137,7 @@ fn bind(address: SocketAddr, kind: Type, ipv6_only: bool) -> Result<Socket, Unav
         })?;
     let bound = (|| {
         if address.is_ipv6() {
-            socket.set_only_v6(ipv6_only)?;
+            socket.set_only_v6(listen.ipv6_only)?;
         }
         if kind == Type::STREAM {
             // Quick restarts despite connections in TIME_WAIT. Not
@@ -162,10 +150,32 @@ fn bind(address: SocketAddr, kind: Type, ipv6_only: bool) -> Result<Socket, Unav
     match bound {
         Ok(()) => Ok(socket),
         Err(error) if address.is_ipv6() && error.kind() == io::ErrorKind::AddrNotAvailable => {
+            if bind_ahead(&socket, address).is_ok() {
+                tracing::warn!(
+                    %address,
+                    "this machine does not have this address (yet): listening for when it does"
+                );
+                return Ok(socket);
+            }
             Err(Unavailable::Ipv6(error))
         }
         Err(error) => Err(Unavailable::Other(error)),
     }
+}
+
+/// Binds an IPv6 address the machine does not have. It may get it in a
+/// moment: while a machine starts, its addresses are still being given out
+/// and checked for duplicates.
+#[cfg(target_os = "linux")]
+fn bind_ahead(socket: &Socket, address: SocketAddr) -> io::Result<()> {
+    socket.set_freebind_v6(true)?;
+    socket.bind(&address.into())
+}
+
+/// Only Linux can.
+#[cfg(not(target_os = "linux"))]
+fn bind_ahead(_: &Socket, _: SocketAddr) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// The connections a listener serves at once: so many in all, and so many
@@ -323,13 +333,12 @@ mod tests {
         let other = SocketAddr::from((Ipv6Addr::LOCALHOST, 5301));
         let no_ipv6 = || io::Error::from(io::ErrorKind::AddrNotAvailable);
 
-        // IPv6-only exactly where an IPv4 address shares the port.
-        let bound = bind_each(&[v4, v6, other], |address, ipv6_only| {
-            Ok((address, ipv6_only))
-        });
-        assert_eq!(bound.unwrap(), [(v4, false), (v6, true), (other, false)]);
+        let list = |addresses: &[SocketAddr]| addresses.iter().copied().collect();
 
-        let skipped = bind_each(&[v4, v6], |address, _| {
+        let bound = bind_each(&list(&[v4, v6, other]), |listen| Ok(listen.address));
+        assert_eq!(bound.unwrap(), [v4, v6, other]);
+
+        let skipped = bind_each(&list(&[v4, v6]), |ListenAddress { address, .. }| {
             if address.is_ipv6() {
                 Err(Unbound::new(address, "udp", Unavailable::Ipv6(no_ipv6())))
             } else {
@@ -338,12 +347,12 @@ mod tests {
         });
         assert_eq!(skipped.unwrap(), [v4]);
 
-        let nothing = bind_each(&[v6], |address, _| {
+        let nothing = bind_each(&list(&[v6]), |ListenAddress { address, .. }| {
             Err::<(), _>(Unbound::new(address, "udp", Unavailable::Ipv6(no_ipv6())))
         });
         assert!(matches!(nothing, Err(BindError::Nothing)));
 
-        let failed = bind_each(&[v4, v6], |address, _| {
+        let failed = bind_each(&list(&[v4, v6]), |ListenAddress { address, .. }| {
             Err::<(), _>(Unbound::new(address, "http", Unavailable::Other(no_ipv6())))
         });
         assert!(

@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::PolicySettings;
 use crate::lists::{self, Lists, Loader, Sources};
-use crate::metrics;
+use crate::metrics::RefreshStatus;
 use crate::policy::{Policy, Replacement};
 
 /// A load still running after this is canceled: a backstop, as the Loader
@@ -178,12 +178,13 @@ fn retry_delay(failures: u32, interval: Option<Duration>) -> Duration {
 }
 
 /// Loads the lists into `policy` as the schedule says, until `shutdown`.
-/// `settings` carries the settings in force, changed by Reloads.
+/// `settings` carries the settings in force, changed by Reloads; `status` is
+/// kept up to date for the Metrics.
 pub async fn run(
     policy: Arc<Policy>,
     loader: Loader,
     mut settings: watch::Receiver<RefreshSettings>,
-    metrics: Arc<metrics::State>,
+    status: watch::Sender<RefreshStatus>,
     shutdown: CancellationToken,
 ) {
     let mut schedule = Schedule::default();
@@ -215,11 +216,11 @@ pub async fn run(
             Action::Idle => {}
         }
         let wake = schedule.wake_at(current.interval);
-        metrics.next_load(
-            schedule
+        status.send_modify(|status| {
+            status.next_load = schedule
                 .due(current.interval)
-                .map(|due| SystemTime::now() + due.saturating_duration_since(Instant::now())),
-        );
+                .map(|due| SystemTime::now() + due.saturating_duration_since(Instant::now()));
+        });
         tokio::select! {
             finished = until_finished(&mut load) => {
                 load = None;
@@ -227,7 +228,9 @@ pub async fn run(
                     Ok(lists) => {
                         let complete = put_in_force(&policy, lists);
                         if complete {
-                            metrics.complete_load(SystemTime::now());
+                            status.send_modify(|status| {
+                                status.last_complete_load = Some(SystemTime::now());
+                            });
                         }
                         complete
                     }

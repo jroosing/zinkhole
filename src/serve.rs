@@ -4,9 +4,11 @@
 //! - SIGHUP reloads the config file: local records, inline rules and the
 //!   other Policy settings apply at once; the lists load again only when
 //!   their sources changed; the log level and the query log change too.
-//!   Server, upstream, cache, HTTP and sync settings apply after a restart,
-//!   and a changed sync role is refused.
-//! - SIGUSR1 logs the queries per Outcome since start and the cache entries.
+//!   Server, upstream, cache, HTTP and sync settings apply after a restart.
+//!   A file with another sync role, or with settings that do not fit the
+//!   server as it runs, is refused.
+//! - SIGUSR1 logs the queries per Outcome since start and the cache entries,
+//!   whatever the log level.
 //! - The list Refresh, the Sync loop and the HTTP port run beside the DNS
 //!   listeners. Should one of them end on its own, the server stops with an
 //!   error, so that whatever runs zinkhole starts all of it again; only an
@@ -14,28 +16,29 @@
 
 use std::future::pending;
 use std::io;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::sync::watch;
 use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 use crate::client::ClientError;
 use crate::clients::AllowedClients;
 use crate::config::{self, Config};
-use crate::http::{self, HttpListeners, MetricsSource};
+use crate::http::{self, HttpListeners};
 use crate::listen::BindError;
 use crate::lists::Loader;
-use crate::logging::Logging;
+use crate::logging::{self, Logging};
 use crate::lookups::{Forwarder, Lookups};
-use crate::metrics;
+use crate::metrics::{Queries, RefreshStatus};
 use crate::policy::Policy;
 use crate::refresh;
 use crate::resolver::Resolver;
+use crate::scrape::MetricsSource;
 use crate::server::{self, Listeners};
-use crate::settings::{self, InForce, RoleChanged};
+use crate::settings::{self, InForce, NeedsRestart};
 use crate::tls::TlsError;
 use crate::upstream::Upstream;
 
@@ -74,35 +77,30 @@ pub async fn run(
     shutdown: CancellationToken,
 ) -> Result<(), ServeError> {
     let loader = Loader::new()?;
-    let addresses: Vec<SocketAddr> = config
-        .server
-        .listen
-        .iter()
-        .map(|address| address.0)
-        .collect();
-    let listeners = Listeners::bind(&addresses)?;
+    let listeners = Listeners::bind(&config.server.listen_addresses())?;
     for address in listeners.addresses() {
         tracing::info!(%address, "answering DNS over UDP and TCP");
     }
     let http_listeners = bind_http(&config)?;
-    let state = Arc::new(metrics::State::new(config.role()));
-    let in_force = Arc::new(InForce::start(&config, &state)?);
+    let in_force = Arc::new(InForce::start(&config)?);
     let resolver = Arc::new(resolver(
         &config,
         Arc::clone(in_force.policy()),
         Upstream::new(&config.upstream)?,
     ));
-    resolver.log_queries(config.log.queries);
 
+    let (refresh_status, refresh_shown) = watch::channel(RefreshStatus::default());
     let refresh = tokio::spawn(refresh::run(
         Arc::clone(in_force.policy()),
         loader,
         in_force.refresh_settings(),
-        Arc::clone(&state),
+        refresh_status,
         shutdown.clone(),
     ));
     let http = http_listeners.map(|listeners| {
-        let router = http_router(&resolver, &state, in_force.router(), &listeners);
+        let metrics =
+            MetricsSource::new(Arc::clone(&resolver), Arc::clone(&in_force), refresh_shown);
+        let router = http_router(metrics, in_force.router(), &listeners);
         tokio::spawn(http::serve(
             listeners,
             router,
@@ -166,7 +164,7 @@ impl Beside {
         let served = loop {
             tokio::select! {
                 _ = hangup.recv() => {
-                    if let Err(error) = reloader.reload(resolver) {
+                    if let Err(error) = reloader.reload() {
                         tracing::error!("reload failed, keeping the current configuration: {error}");
                     }
                 }
@@ -263,15 +261,11 @@ impl<T> Background<T> {
 
 /// `GET /metrics`, and `GET /sync` on an origin.
 fn http_router(
-    resolver: &Arc<Resolver<Upstream>>,
-    state: &Arc<metrics::State>,
+    metrics: MetricsSource,
     sync: Option<axum::Router>,
     listeners: &HttpListeners,
 ) -> axum::Router {
-    let router = http::metrics_router(MetricsSource {
-        resolver: Arc::clone(resolver),
-        state: Arc::clone(state),
-    });
+    let router = metrics.router();
     let Some(sync) = sync else {
         return router;
     };
@@ -286,8 +280,7 @@ fn bind_http(config: &Config) -> Result<Option<HttpListeners>, BindError> {
     let Some(settings) = &config.http else {
         return Ok(None);
     };
-    let addresses: Vec<SocketAddr> = settings.listen.iter().map(|address| address.0).collect();
-    let bound = HttpListeners::bind(&addresses)?;
+    let bound = HttpListeners::bind(&settings.listen_addresses())?;
     for address in bound.addresses() {
         tracing::info!("serving the Metrics on http://{address}/metrics");
     }
@@ -310,7 +303,7 @@ pub enum ReloadError {
     #[error(transparent)]
     Config(#[from] config::Error),
     #[error(transparent)]
-    RoleChanged(#[from] RoleChanged),
+    NeedsRestart(#[from] NeedsRestart),
 }
 
 /// Applies the config file again, as far as it can while running.
@@ -344,14 +337,14 @@ impl Reloader {
     ///
     /// # Errors
     ///
-    /// The file is invalid or changes the sync role; nothing changed then.
-    pub fn reload<F: Forwarder>(&self, resolver: &Resolver<F>) -> Result<(), ReloadError> {
+    /// The file is invalid, or cannot be applied while running; nothing
+    /// changed then.
+    pub fn reload(&self) -> Result<(), ReloadError> {
         let new = Config::load(&self.path)?;
         self.in_force.reload(&new)?;
         if let Some(logging) = &self.logging {
-            logging.set_level(new.log.level);
+            logging.apply(&new.log);
         }
-        resolver.log_queries(new.log.queries);
         tracing::info!("configuration reloaded");
 
         let restart = self.needs_restart(&new);
@@ -364,14 +357,30 @@ impl Reloader {
     /// The settings in `new` that differ from those running and only apply
     /// after a restart.
     fn needs_restart(&self, new: &Config) -> Vec<&'static str> {
+        // Every section by name: a new one cannot be forgotten here.
+        let Config {
+            server,
+            upstream,
+            cache,
+            blocking: _,
+            local: _,
+            log:
+                config::Log {
+                    level: _,
+                    queries: _,
+                    format,
+                },
+            http,
+            sync,
+        } = new;
         let old = &self.started;
         [
-            ("server", old.server != new.server),
-            ("upstream", old.upstream != new.upstream),
-            ("cache", old.cache != new.cache),
-            ("http", old.http != new.http),
-            ("log.format", old.log.format != new.log.format),
-            ("sync", old.sync != new.sync),
+            ("server", old.server != *server),
+            ("upstream", old.upstream != *upstream),
+            ("cache", old.cache != *cache),
+            ("http", old.http != *http),
+            ("log.format", old.log.format != *format),
+            ("sync", old.sync != *sync),
         ]
         .into_iter()
         .filter_map(|(section, changed)| changed.then_some(section))
@@ -383,6 +392,7 @@ impl Reloader {
 /// the cache entries.
 fn log_summary<F: Forwarder>(resolver: &Resolver<F>) {
     tracing::info!(
+        target: logging::SUMMARY,
         cache_entries = resolver.lookups().cache_entries(),
         "queries since start: {}",
         summary(resolver.queries())
@@ -390,7 +400,7 @@ fn log_summary<F: Forwarder>(resolver: &Resolver<F>) {
 }
 
 /// `local=3 blocked=1 ...`: every Outcome with its count.
-fn summary(queries: &metrics::Queries) -> String {
+fn summary(queries: &Queries) -> String {
     queries
         .counts()
         .map(|(outcome, count)| format!("{outcome}={count}"))

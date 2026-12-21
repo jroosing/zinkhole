@@ -17,7 +17,6 @@
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
@@ -25,10 +24,12 @@ use hickory_proto::rr::{DNSClass, Name, RData, RecordType};
 
 use crate::answer;
 use crate::clients::AllowedClients;
-use crate::lookups::{Forwarder, Found, Lookups, Target};
+use crate::logging;
+use crate::lookups::{Forwarder, Found, Lookups};
 use crate::metrics::Queries;
 use crate::name::DomainName;
 use crate::policy::{Decision, Policy};
+use crate::question::{Question, Target};
 
 /// Defines [`Outcome`] from one list of its variants and their names, so
 /// that none can be missing from [`Outcome::ALL`], which the counters and
@@ -98,8 +99,6 @@ pub struct Resolver<F> {
     lookups: Lookups<F>,
     allowed: AllowedClients,
     queries: Queries,
-    /// One log line per query (`log.queries`).
-    log_queries: AtomicBool,
 }
 
 impl<F: Forwarder> Resolver<F> {
@@ -110,7 +109,6 @@ impl<F: Forwarder> Resolver<F> {
             lookups,
             allowed,
             queries: Queries::default(),
-            log_queries: AtomicBool::new(false),
         }
     }
 
@@ -118,11 +116,6 @@ impl<F: Forwarder> Resolver<F> {
     #[must_use]
     pub fn queries(&self) -> &Queries {
         &self.queries
-    }
-
-    /// Turns the per-query log on or off.
-    pub fn log_queries(&self, on: bool) {
-        self.log_queries.store(on, Ordering::Relaxed);
     }
 
     #[must_use]
@@ -150,31 +143,29 @@ impl<F: Forwarder> Resolver<F> {
         reply
     }
 
-    /// True if a UDP query from `client` is to be dropped without reading it,
-    /// because the client may not query: it is counted and logged as refused,
-    /// as it would be had it come as far as [`Resolver::handle`].
-    pub fn drops_unread(&self, client: IpAddr) -> bool {
-        let drop = !self.allowed.allow(client);
-        if drop {
+    /// True if a UDP query from `client` is not even to be read, because the
+    /// client may not query: it is counted and logged as refused, as it would
+    /// be had it come as far as [`Resolver::handle`].
+    pub fn refuses_unread(&self, client: IpAddr) -> bool {
+        let refused = !self.allowed.allow(client);
+        if refused {
             self.record(client, None, Outcome::Refused, Instant::now());
         }
-        drop
+        refused
     }
 
-    /// Counts a query answered with `outcome`, and logs it if the query log
-    /// is on.
+    /// Counts a query answered with `outcome`, and logs it (the arguments
+    /// are only worked out if the query log is on).
     fn record(&self, client: IpAddr, question: Option<&Query>, outcome: Outcome, started: Instant) {
         self.queries.record(outcome);
-        if self.log_queries.load(Ordering::Relaxed) {
-            tracing::info!(
-                target: "zinkhole::query",
-                %client,
-                name = %question.map_or_else(|| "-".to_owned(), |q| shown_name(q.name())),
-                r#type = %question.map_or_else(|| "-".to_owned(), |q| q.query_type().to_string()),
-                %outcome,
-                micros = started.elapsed().as_micros(),
-            );
-        }
+        tracing::info!(
+            target: logging::QUERIES,
+            %client,
+            name = %question.map_or_else(|| "-".to_owned(), |q| shown_name(q.name())),
+            r#type = %question.map_or_else(|| "-".to_owned(), |q| q.query_type().to_string()),
+            %outcome,
+            micros = started.elapsed().as_micros(),
+        );
     }
 
     /// The reply, and the query if it could be read.
@@ -242,12 +233,7 @@ impl<F: Forwarder> Resolver<F> {
                 Outcome::Refused,
             ));
         }
-        let Some(name) = DomainName::from_wire(question.name()) else {
-            return Ok((
-                answer::response(query, ResponseCode::Refused),
-                Outcome::Invalid,
-            ));
-        };
+        let name = DomainName::from_wire(question.name());
         Ok(match self.policy.decide(&name, qtype) {
             Decision::Local { addresses, ttl } => (
                 answer::addresses(query, &addresses, ttl, true),
@@ -274,7 +260,10 @@ impl<F: Forwarder> Resolver<F> {
         let failed = |outcome| (answer::response(query, ResponseCode::ServFail), outcome);
         // The aliases are checked on every answer, cached ones too, so a
         // Reload that changes the rules applies at once.
-        match self.lookups.find(query, target).await {
+        let Some(question) = Question::of(query, target) else {
+            return failed(Outcome::Invalid);
+        };
+        match self.lookups.find(&question).await {
             Found::Fresh(fresh) => self.alias_checked(query, name, fresh, Outcome::Forwarded),
             Found::Cached(cached) => self.alias_checked(query, name, cached, Outcome::Cached),
             Found::Nothing => failed(Outcome::Failed),
@@ -295,8 +284,9 @@ impl<F: Forwarder> Resolver<F> {
             .answers
             .iter()
             .find_map(|record| match &record.data {
-                RData::CNAME(target) => DomainName::from_wire(&target.0)
-                    .and_then(|target| self.policy.block_alias(name, &target)),
+                RData::CNAME(target) => self
+                    .policy
+                    .block_alias(name, &DomainName::from_wire(&target.0)),
                 _ => None,
             });
         match blocked {

@@ -74,8 +74,8 @@ For your own config, see [Docker](#docker).
 zinkhole serve               # run the server
 zinkhole check               # validate the config (no network), then exit
 zinkhole check --lists       # also load every list once and count them
-zinkhole healthcheck [ADDR]  # ask a running server for "localhost" (default: where the
-                             # config listens, loopback for a wildcard; else 127.0.0.1:53)
+zinkhole healthcheck [ADDR]  # is the server answering? (default: where the config
+                             # listens, loopback for a wildcard; else 127.0.0.1:53)
 zinkhole secret              # print a new secret for sync
 zinkhole --version
 ```
@@ -86,8 +86,8 @@ failed list or an unhealthy server, 2 wrong usage.
 
 | Signal    | Effect |
 |-----------|--------|
-| `SIGHUP`  | Reload the config file; on a replica, also sync now. Server, upstream, cache, HTTP and sync settings need a restart (a reload names any it sees changed) |
-| `SIGUSR1` | Log the queries per outcome since start and the cache entries |
+| `SIGHUP`  | Reload the config file; on a replica, also sync now. Server, upstream, cache, HTTP and sync settings need a restart (a reload names any it sees changed). A file that is invalid, or whose settings do not fit the server as it runs, changes nothing |
+| `SIGUSR1` | Log the queries per outcome since start and the cache entries, whatever the log level |
 | `SIGTERM`, `SIGINT` | Shut down, canceling queries in flight |
 
 Should the list refresh, the sync loop or the HTTP port ever stop on its own,
@@ -334,7 +334,7 @@ curl http://192.168.1.5:5380/metrics
 |--------|---------|
 | `zinkhole_queries_total{outcome}` | Queries since start, by [how they were answered](#how-a-query-is-answered): `local`, `blocked`, `private`, `cached`, `forwarded`, `failed`, `bogus`, `refused`, `invalid` |
 | `zinkhole_upstream_answer_duration_seconds{server}` | Histogram of upstream answer times; its `_count` is the answers. `server` is the address of a plain server, or an encrypted one's URL without its path, with its address: `https://dns.quad9.net (9.9.9.9)` |
-| `zinkhole_upstream_failures_total{server}` | Timeouts, connection errors, malformed answers and `REFUSED` |
+| `zinkhole_upstream_failures_total{server}` | Timeouts, connection errors, malformed answers, and codes such as `REFUSED` or `FORMERR` |
 | `zinkhole_upstream_preferred{server}` | 1 for the server asked first |
 | `zinkhole_blocked_domains`, `zinkhole_allowed_domains` | Domains in the lists in force |
 | `zinkhole_local_records`, `zinkhole_cache_entries` | Configured local records; answers in the cache |
@@ -353,8 +353,10 @@ without credentials or query strings.
 ## How a query is answered
 
 1. Client not in `server.allow_clients` → dropped (UDP); its TCP connection
-   is closed on arrival
-2. Name in `local.records` (or PTR for one of their addresses) → local answer
+   is closed on arrival. Only the machine zinkhole runs on is told `REFUSED`
+   over UDP, for the health check
+2. Name in `local.records` (or the reverse name of one of their addresses)
+   → local answer
 3. Blocked by a list or inline rule, and not allowed → `0.0.0.0`/`::` or
    `NXDOMAIN`
 4. Name in a zone of `local.forward` → as 6–7, with the zone's server
@@ -425,18 +427,20 @@ run locally (`publish --dry-run`).
 |--------|----------------|
 | `main.rs`, `serve.rs` | The CLI; wiring the parts together, signals, Reload |
 | `config.rs` | The TOML config: typed, validated |
-| `server.rs`, `listen.rs` | UDP and TCP listeners: a task per query, TCP limits; binding and admitting connections, shared with the HTTP port |
+| `addresses.rs` | What a list of listen addresses takes: for binding them, the config checks and the health check |
+| `server.rs`, `udp.rs`, `listen.rs` | UDP and TCP listeners: a task per query, TCP limits; UDP answers from the address that was asked; binding and admitting connections, shared with the HTTP port |
 | `clients.rs` | The Allowed clients, for DNS and HTTP alike |
 | `resolver.rs` | The query pipeline above, query counting and log |
 | `policy.rs` | The Policy: local records, rules, forwarded zones and private names, and blocked aliases (ADR-0001) |
 | `local.rs`, `domain_set.rs`, `rules.rs`, `name.rs` | Local records and reverse lookups; domain sets with subdomain matching; the list line parser; normalized names |
 | `answer.rs` | Building responses: local, blocked, negative, truncated |
+| `question.rs` | What is asked upstream, and so what an answer depends on |
 | `lookups.rs`, `cache.rs` | Answers from upstream: one lookup per question at a time, failures remembered, serve-stale; the answer cache (moka) |
-| `upstream.rs` | Failover; plain DNS with TCP fallback; DNS over HTTPS and QUIC (hickory) |
+| `upstream.rs` | Failover, and what counts as an answer; plain DNS with TCP fallback; DNS over HTTPS and QUIC (hickory) |
 | `lists.rs`, `refresh.rs` | The lists: sources, streaming downloads, and whether new lists replace the current ones; when lists load |
 | `settings.rs` | The Policy settings in force, by sync role: from the file or from the origin, at a start, a Reload or a Sync |
 | `sync.rs` | The Sync exchange: the origin's endpoint, the replica's fetch and state file, sealing |
-| `http.rs`, `metrics.rs` | The HTTP port; the Prometheus metrics |
+| `http.rs`, `scrape.rs`, `metrics.rs` | The HTTP port; `GET /metrics`, gathered from the parts that keep them; the Prometheus format |
 | `logging.rs`, `tls.rs`, `client.rs` | Log output; TLS with the compiled-in roots; what the HTTP clients share |
 
 The design as a whole is described in
@@ -480,7 +484,7 @@ failed.
 - Only allowed client networks are answered (default: private ranges), so
   an accidentally exposed port is not an open resolver; UDP queries from
   others are dropped, not answered, so the server cannot be used to reflect
-  traffic. At most 2048 UDP queries are worked on at once, so a flood cannot
+  traffic (only the machine itself gets a bare `REFUSED`). At most 2048 UDP queries are worked on at once, so a flood cannot
   fill the memory. TCP: at most 16 connections, 4 per client address, closed
   after 5 seconds idle or 100 queries. Zone transfers and non-IN classes are
   refused.

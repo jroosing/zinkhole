@@ -1,8 +1,11 @@
-//! Log lines on standard error, as text or JSON. The level can change while
-//! running (a Reload); the format needs a restart.
+//! Log lines on standard error, as text or JSON. All of the `[log]` section
+//! but the format can change while running (a Reload).
 //!
-//! zinkhole's own events go out from the configured level up; the libraries
-//! it uses only from warnings up, unless the level is `debug`.
+//! - zinkhole's own events go out from the configured level up; the libraries
+//!   it uses only from warnings up, unless the level is `debug`.
+//! - What was asked for by itself goes out whatever the level: the query log
+//!   ([`QUERIES`], with `log.queries`) and the summary ([`SUMMARY`], on
+//!   SIGUSR1).
 
 use std::io::{self, IsTerminal as _};
 
@@ -14,16 +17,22 @@ use tracing_subscriber::{Registry, fmt, reload};
 
 use crate::config::{self, LogFormat, LogLevel};
 
-/// Changes the level of the logging set up by [`init`].
+/// The target of the query log: one line per query.
+pub(crate) const QUERIES: &str = "zinkhole::query";
+/// The target of the summary logged on SIGUSR1.
+pub(crate) const SUMMARY: &str = "zinkhole::summary";
+
+/// Changes the logging set up by [`init`].
 #[derive(Debug, Clone)]
 pub struct Logging {
     filter: reload::Handle<Targets, Registry>,
 }
 
 impl Logging {
-    pub fn set_level(&self, level: LogLevel) {
-        if let Err(error) = self.filter.reload(targets(level)) {
-            tracing::warn!(%error, "cannot change the log level");
+    /// Logs as `settings` say from now on, except for the format.
+    pub fn apply(&self, settings: &config::Log) {
+        if let Err(error) = self.filter.reload(targets(settings)) {
+            tracing::warn!(%error, "cannot change the logging");
         }
     }
 }
@@ -32,7 +41,7 @@ impl Logging {
 /// (as in tests), which then stays as it was.
 #[must_use]
 pub fn init(settings: &config::Log) -> Option<Logging> {
-    let (filter, handle) = reload::Layer::new(targets(settings.level));
+    let (filter, handle) = reload::Layer::new(targets(settings));
     let ansi = io::stderr().is_terminal();
     let (text, json) = match settings.format {
         LogFormat::Text => (
@@ -50,8 +59,8 @@ pub fn init(settings: &config::Log) -> Option<Logging> {
         .map(|()| Logging { filter: handle })
 }
 
-fn targets(level: LogLevel) -> Targets {
-    let level = match level {
+fn targets(settings: &config::Log) -> Targets {
+    let level = match settings.level {
         LogLevel::Error => LevelFilter::ERROR,
         LogLevel::Warn => LevelFilter::WARN,
         LogLevel::Info => LevelFilter::INFO,
@@ -66,5 +75,49 @@ fn targets(level: LogLevel) -> Targets {
     };
     Targets::new()
         .with_target("zinkhole", level)
+        .with_target(
+            QUERIES,
+            if settings.queries {
+                LevelFilter::INFO
+            } else {
+                LevelFilter::OFF
+            },
+        )
+        .with_target(SUMMARY, LevelFilter::INFO)
         .with_default(libraries)
+}
+
+#[cfg(test)]
+mod tests {
+    use tracing::Level;
+
+    use super::*;
+
+    #[test]
+    fn the_query_log_and_the_summary_do_not_depend_on_the_level() {
+        for level in [
+            LogLevel::Error,
+            LogLevel::Warn,
+            LogLevel::Info,
+            LogLevel::Debug,
+        ] {
+            for queries in [false, true] {
+                let targets = targets(&config::Log {
+                    level,
+                    queries,
+                    ..config::Log::default()
+                });
+                assert_eq!(targets.would_enable(QUERIES, &Level::INFO), queries);
+                assert!(targets.would_enable(SUMMARY, &Level::INFO));
+                assert_eq!(
+                    targets.would_enable("zinkhole::serve", &Level::INFO),
+                    matches!(level, LogLevel::Info | LogLevel::Debug)
+                );
+                assert_eq!(
+                    targets.would_enable("hickory_net", &Level::INFO),
+                    level == LogLevel::Debug
+                );
+            }
+        }
+    }
 }

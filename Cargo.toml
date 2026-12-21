@@ -24,12 +24,13 @@ hyper-util = { version = "0.1.22", features = ["tokio", "server", "http1", "serv
 indexmap = { version = "2.15.0", features = ["serde"] }
 ipnet = { version = "2.12.3", features = ["serde"] }
 moka = { version = "0.12.16", features = ["sync"] }
+quinn-udp = { version = "0.5.16", default-features = false, features = ["tracing"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "gzip", "deflate"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 secrecy = { version = "0.10.3", features = ["serde"] }
 serde = { version = "1.0.230", features = ["derive"] }
 sha2 = { version = "0.11.3", default-features = false }
-socket2 = "0.6.7"
+socket2 = { version = "0.6.7", features = ["all"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "fs", "io-util"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }

@@ -18,7 +18,8 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::task::JoinHandle;
 
 use crate::answer;
-use crate::lookups::{ForwardError, Forwarder, Target};
+use crate::lookups::{ForwardError, Forwarder};
+use crate::question::{Question, Target};
 
 /// What a stub does with each query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +29,10 @@ pub(crate) enum Behaviour {
     /// Never answers.
     Silent,
     Refuse,
+    /// FORMERR, whatever is asked.
+    FormErr,
+    /// Knows nothing of EDNS: FORMERR for a query with it, else the answer.
+    NoEdns,
     /// SERVFAIL, as when the server cannot reach the authoritative ones.
     ServFail,
     /// DNS over HTTPS: HTTP 503 instead of an answer (plain DNS: silence).
@@ -131,6 +136,10 @@ fn answer(query: &Message, behaviour: Behaviour, over_tcp: bool) -> Option<Messa
     match behaviour {
         Behaviour::Answer | Behaviour::SpoofFirst => answer.answers.push(a(owner)),
         Behaviour::Silent | Behaviour::HttpError => return None,
+        Behaviour::NoEdns if query.edns.is_none() => answer.answers.push(a(owner)),
+        Behaviour::FormErr | Behaviour::NoEdns => {
+            answer.metadata.response_code = ResponseCode::FormErr;
+        }
         Behaviour::Refuse => answer.metadata.response_code = ResponseCode::Refused,
         Behaviour::ServFail => answer.metadata.response_code = ResponseCode::ServFail,
         Behaviour::Truncate if over_tcp => answer.answers.push(a(owner)),
@@ -704,10 +713,10 @@ pub(crate) enum Scripted {
     Answer,
     /// A CNAME to `cdn.tracker.net`, then its A record.
     Alias,
+    /// The same to a name with a dot within its first label.
+    AliasWithDot,
     /// No server answers.
     Fail,
-    /// The server answers SERVFAIL.
-    ServFail,
     /// The answer fails DNSSEC validation.
     Bogus,
     /// Answers after this long.
@@ -742,17 +751,27 @@ impl TestForwarder {
 }
 
 impl Forwarder for TestForwarder {
-    async fn forward(&self, query: Message, target: Target) -> Result<Message, ForwardError> {
+    async fn forward(&self, question: &Question) -> Result<Message, ForwardError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.sent.lock().unwrap().push((query.clone(), target));
+        let query = question.to_query();
+        self.sent
+            .lock()
+            .unwrap()
+            .push((query.clone(), question.target));
         let scripted = *self.scripted.lock().unwrap();
         let owner = query.queries[0].name().clone();
         let mut answer = answer::response(&query, ResponseCode::NoError);
         let a = |name: Name| Record::from_rdata(name, 300, RData::A(A(Ipv4Addr::new(1, 2, 3, 4))));
         match scripted {
             Scripted::Answer => answer.answers.push(a(owner)),
-            Scripted::Alias => {
-                let target = Name::from_str("cdn.tracker.net.").unwrap();
+            Scripted::Alias | Scripted::AliasWithDot => {
+                let dotted = matches!(scripted, Scripted::AliasWithDot);
+                let target = if dotted {
+                    "a\\.b.tracker.net."
+                } else {
+                    "cdn.tracker.net."
+                };
+                let target = Name::from_ascii(target).unwrap();
                 answer.answers.push(Record::from_rdata(
                     owner,
                     300,
@@ -761,7 +780,6 @@ impl Forwarder for TestForwarder {
                 answer.answers.push(a(target));
             }
             Scripted::Fail => return Err(ForwardError::NoAnswer),
-            Scripted::ServFail => answer.metadata.response_code = ResponseCode::ServFail,
             Scripted::Bogus => return Err(ForwardError::Bogus),
             Scripted::Slow(delay) => {
                 tokio::time::sleep(delay).await;

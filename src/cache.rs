@@ -1,5 +1,4 @@
-//! A bounded cache of upstream answers, keyed by question and the client's
-//! DNSSEC flags. Bounded by memory (`cache.size_mb`): each entry weighs what
+//! A bounded cache of upstream answers, by [`Question`]. Bounded by memory (`cache.size_mb`): each entry weighs what
 //! it takes in memory, estimated. On a hit, record TTLs are lowered by the
 //! time spent in the cache. An expired entry is kept `serve_stale` longer,
 //! for when no upstream server answers (RFC 8767): [`Cache::lookup_stale`]
@@ -7,12 +6,13 @@
 //!
 //! The current time is passed in, so expiry is tested without waiting.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hickory_proto::op::{Message, ResponseCode};
-use hickory_proto::rr::{LowerName, RData, Record, RecordType};
+use hickory_proto::op::Message;
+use hickory_proto::rr::{RData, Record};
+
+use crate::question::Question;
 
 /// TTL of stale answers, as RFC 8767 recommends: clients ask again soon, when
 /// the upstream servers may be back.
@@ -22,42 +22,6 @@ pub const STALE_TTL: u32 = 30;
 /// bookkeeping (the entry, its place in the access and expiry queues) and
 /// the allocations' headers. An estimate, on the generous side.
 const BOOKKEEPING: usize = 256;
-
-/// What an answer depends on: the question, whether the client used EDNS,
-/// set DO (DNSSEC records wanted) or CD (no validation wanted), and which
-/// server it came from.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Key {
-    pub name: LowerName,
-    pub qtype: RecordType,
-    pub edns: bool,
-    pub dnssec_ok: bool,
-    pub checking_disabled: bool,
-    /// The forwarded zone's server the answer came from; None for the
-    /// upstream servers. A Reload or a Sync that changes the zones then
-    /// misses the old answers instead of serving them.
-    pub zone: Option<SocketAddr>,
-}
-
-impl Key {
-    /// The key of `query`'s question, if it has one, for an answer from the
-    /// forwarded zone's server `zone`, or from the upstream servers.
-    #[must_use]
-    pub fn of(query: &Message, zone: Option<SocketAddr>) -> Option<Key> {
-        let question = query.queries.first()?;
-        Some(Key {
-            name: LowerName::new(question.name()),
-            qtype: question.query_type(),
-            edns: query.edns.is_some(),
-            dnssec_ok: query
-                .edns
-                .as_ref()
-                .is_some_and(|edns| edns.flags().dnssec_ok),
-            checking_disabled: query.metadata.checking_disabled,
-            zone,
-        })
-    }
-}
 
 #[derive(Debug)]
 struct Entry {
@@ -70,7 +34,7 @@ struct Entry {
 
 pub struct Cache {
     /// None when `size_mb` is 0.
-    entries: Option<moka::sync::Cache<Key, Arc<Entry>>>,
+    entries: Option<moka::sync::Cache<Question, Arc<Entry>>>,
     min_ttl: u32,
     max_ttl: u32,
     serve_stale: Duration,
@@ -96,8 +60,13 @@ impl ExpireAfterStale {
     }
 }
 
-impl moka::Expiry<Key, Arc<Entry>> for ExpireAfterStale {
-    fn expire_after_create(&self, _: &Key, entry: &Arc<Entry>, _: Instant) -> Option<Duration> {
+impl moka::Expiry<Question, Arc<Entry>> for ExpireAfterStale {
+    fn expire_after_create(
+        &self,
+        _: &Question,
+        entry: &Arc<Entry>,
+        _: Instant,
+    ) -> Option<Duration> {
         Some(self.lifetime(entry))
     }
 
@@ -106,7 +75,7 @@ impl moka::Expiry<Key, Arc<Entry>> for ExpireAfterStale {
     /// moment ago, and with it the stale answer for an outage.)
     fn expire_after_update(
         &self,
-        _: &Key,
+        _: &Question,
         entry: &Arc<Entry>,
         _: Instant,
         _: Option<Duration>,
@@ -122,7 +91,7 @@ impl Cache {
         let entries = (settings.size_mb > 0).then(|| {
             moka::sync::Cache::builder()
                 .max_capacity(u64::from(settings.size_mb) * 1024 * 1024)
-                .weigher(|key: &Key, entry: &Arc<Entry>| weight(key, &entry.answer))
+                .weigher(|key: &Question, entry: &Arc<Entry>| weight(key, &entry.answer))
                 .expire_after(ExpireAfterStale { serve_stale })
                 .build()
         });
@@ -136,7 +105,7 @@ impl Cache {
 
     /// A fresh answer for `key`, with TTLs lowered by its age.
     #[must_use]
-    pub fn lookup(&self, key: &Key, now: Instant) -> Option<Message> {
+    pub fn lookup(&self, key: &Question, now: Instant) -> Option<Message> {
         let entry = self.entries.as_ref()?.get(key)?;
         let age = now.saturating_duration_since(entry.stored_at).as_secs();
         let age = u32::try_from(age).ok().filter(|&age| age < entry.ttl)?;
@@ -149,7 +118,7 @@ impl Cache {
     /// `serve_stale` ago, with every TTL [`STALE_TTL`]. Only for when no
     /// upstream server answers.
     #[must_use]
-    pub fn lookup_stale(&self, key: &Key, now: Instant) -> Option<Message> {
+    pub fn lookup_stale(&self, key: &Question, now: Instant) -> Option<Message> {
         if let Some(fresh) = self.lookup(key, now) {
             return Some(fresh);
         }
@@ -163,15 +132,12 @@ impl Cache {
         Some(answer)
     }
 
-    /// Keeps `answer` (an upstream answer to the question of `key`) if it is
-    /// cacheable: NOERROR or NXDOMAIN, not truncated, and with a record whose
-    /// TTL is above zero once clamped to `min_ttl` and `max_ttl`.
-    pub fn store(&self, key: Key, answer: &Message, now: Instant) {
+    /// Keeps `answer`, a server's answer to the question `key`, if it is
+    /// cacheable: not truncated, and with a record whose TTL is above zero
+    /// once clamped to `min_ttl` and `max_ttl`.
+    pub fn store(&self, key: Question, answer: &Message, now: Instant) {
         let Some(entries) = &self.entries else { return };
-        let code = answer.metadata.response_code;
-        if answer.metadata.truncation
-            || !matches!(code, ResponseCode::NoError | ResponseCode::NXDomain)
-        {
+        if answer.metadata.truncation {
             return;
         }
         let mut answer = answer.clone();
@@ -206,11 +172,11 @@ impl Cache {
 /// An answer is kept decoded, which is several times its encoded size: the
 /// message, each record, and (taken as their encoded size) the names and
 /// record data that live outside those.
-fn weight(key: &Key, answer: &Message) -> u32 {
+fn weight(key: &Question, answer: &Message) -> u32 {
     let records = answer.answers.len() + answer.authorities.len() + answer.additionals.len();
     let encoded = answer.to_vec().map_or(usize::MAX, |bytes| bytes.len());
     let bytes = BOOKKEEPING
-        .saturating_add(size_of::<Key>())
+        .saturating_add(size_of::<Question>())
         .saturating_add(key.name.len())
         .saturating_add(size_of::<Entry>())
         .saturating_add(records.saturating_mul(size_of::<Record>()))
@@ -259,9 +225,10 @@ fn min_ttl(answer: &Message) -> Option<u32> {
 mod tests {
     use super::*;
     use crate::answer;
-    use hickory_proto::op::Query;
+    use crate::question::Target;
+    use hickory_proto::op::{Query, ResponseCode};
     use hickory_proto::rr::rdata::A;
-    use hickory_proto::rr::{Name, Record};
+    use hickory_proto::rr::{Name, RecordType};
     use std::net::Ipv4Addr;
     use std::str::FromStr;
 
@@ -280,6 +247,10 @@ mod tests {
         query
     }
 
+    fn key(query: &Message) -> Question {
+        Question::of(query, Target::Upstream).unwrap()
+    }
+
     /// An upstream answer to `query` with one A record.
     fn upstream_answer(query: &Message, ttl: u32) -> Message {
         let mut answer = answer::response(query, ResponseCode::NoError);
@@ -296,7 +267,7 @@ mod tests {
     fn a_hit_lowers_the_ttls_by_the_age_and_expires() {
         let cache = new_cache(0);
         let query = query("example.com.");
-        let key = Key::of(&query, None).unwrap();
+        let key = key(&query);
         let now = Instant::now();
         cache.store(key.clone(), &upstream_answer(&query, 100), now);
 
@@ -311,24 +282,12 @@ mod tests {
         let cache = new_cache(0);
         let now = Instant::now();
         let lower = query("example.com.");
-        cache.store(
-            Key::of(&lower, None).unwrap(),
-            &upstream_answer(&lower, 100),
-            now,
-        );
-        assert!(
-            cache
-                .lookup(&Key::of(&query("EXAMPLE.com."), None).unwrap(), now)
-                .is_some()
-        );
+        cache.store(key(&lower), &upstream_answer(&lower, 100), now);
+        assert!(cache.lookup(&key(&query("EXAMPLE.com.")), now).is_some());
 
         let mut with_do = query("example.com.");
         with_do.edns = Some(answer::fresh_edns(true));
-        assert!(
-            cache
-                .lookup(&Key::of(&with_do, None).unwrap(), now)
-                .is_none()
-        );
+        assert!(cache.lookup(&key(&with_do), now).is_none());
     }
 
     #[test]
@@ -342,49 +301,21 @@ mod tests {
         let now = Instant::now();
 
         let low = query("low.example.");
-        cache.store(Key::of(&low, None).unwrap(), &upstream_answer(&low, 5), now);
-        assert_eq!(
-            cache
-                .lookup(&Key::of(&low, None).unwrap(), now)
-                .unwrap()
-                .answers[0]
-                .ttl,
-            60
-        );
+        cache.store(key(&low), &upstream_answer(&low, 5), now);
+        assert_eq!(cache.lookup(&key(&low), now).unwrap().answers[0].ttl, 60);
         let high = query("high.example.");
-        cache.store(
-            Key::of(&high, None).unwrap(),
-            &upstream_answer(&high, 86_400),
-            now,
-        );
-        assert_eq!(
-            cache
-                .lookup(&Key::of(&high, None).unwrap(), now)
-                .unwrap()
-                .answers[0]
-                .ttl,
-            120
-        );
+        cache.store(key(&high), &upstream_answer(&high, 86_400), now);
+        assert_eq!(cache.lookup(&key(&high), now).unwrap().answers[0].ttl, 120);
 
         let unclamped = new_cache(0);
         let zero = query("zero.example.");
-        unclamped.store(
-            Key::of(&zero, None).unwrap(),
-            &upstream_answer(&zero, 0),
-            now,
-        );
-        let failed = query("failed.example.");
-        unclamped.store(
-            Key::of(&failed, None).unwrap(),
-            &answer::response(&failed, ResponseCode::ServFail),
-            now,
-        );
+        unclamped.store(key(&zero), &upstream_answer(&zero, 0), now);
         let mut cut = upstream_answer(&query("cut.example."), 100);
         cut.metadata.truncation = true;
-        unclamped.store(Key::of(&query("cut.example."), None).unwrap(), &cut, now);
+        unclamped.store(key(&query("cut.example.")), &cut, now);
         let empty = query("empty.example.");
         unclamped.store(
-            Key::of(&empty, None).unwrap(),
+            key(&empty),
             &answer::response(&empty, ResponseCode::NoError),
             now,
         );
@@ -395,7 +326,7 @@ mod tests {
     fn a_negative_answer_lives_as_long_as_its_soa_minimum() {
         let cache = new_cache(0);
         let query = query("nothing.example.");
-        let key = Key::of(&query, None).unwrap();
+        let key = key(&query);
         let now = Instant::now();
         let mut negative = answer::negative(&query, ResponseCode::NXDomain, 300);
         if let RData::SOA(soa) = &mut negative.authorities[0].data {
@@ -410,7 +341,7 @@ mod tests {
     fn an_expired_answer_is_served_stale_with_ttl_30_within_the_window() {
         let cache = new_cache(1);
         let query = query("example.com.");
-        let key = Key::of(&query, None).unwrap();
+        let key = key(&query);
         let now = Instant::now();
         cache.store(key.clone(), &upstream_answer(&query, 10), now);
 
@@ -434,7 +365,7 @@ mod tests {
     #[test]
     fn an_entry_weighs_what_it_takes_in_memory_not_its_encoded_size() {
         let query = query("example.com.");
-        let key = Key::of(&query, None).unwrap();
+        let key = key(&query);
         let mut one = upstream_answer(&query, 100);
         one.queries.clear();
         let mut two = one.clone();
@@ -454,11 +385,7 @@ mod tests {
         let now = Instant::now();
         for i in 0..5000 {
             let query = query(&format!("host{i}.example.com."));
-            cache.store(
-                Key::of(&query, None).unwrap(),
-                &upstream_answer(&query, 100),
-                now,
-            );
+            cache.store(key(&query), &upstream_answer(&query, 100), now);
         }
         let kept = usize::try_from(cache.entry_count()).unwrap();
         assert!(kept > 0);
@@ -473,7 +400,7 @@ mod tests {
     fn an_answer_stored_again_is_kept_as_long_as_a_new_one() {
         let cache = new_cache(0);
         let query = query("example.com.");
-        let key = Key::of(&query, None).unwrap();
+        let key = key(&query);
         let wait = |millis| std::thread::sleep(Duration::from_millis(millis));
 
         // The entries' removal runs on the real clock: stored again three
@@ -498,7 +425,7 @@ mod tests {
             serve_stale_hours: 24,
         });
         let query = query("example.com.");
-        let key = Key::of(&query, None).unwrap();
+        let key = key(&query);
         cache.store(key.clone(), &upstream_answer(&query, 100), Instant::now());
         assert!(cache.lookup(&key, Instant::now()).is_none());
     }

@@ -4,6 +4,7 @@
 //! container health check.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
@@ -14,6 +15,8 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Unhealthy {
+    #[error("no address to ask")]
+    NoTarget,
     #[error("cannot ask {server}: {source}")]
     Socket {
         server: SocketAddr,
@@ -21,37 +24,49 @@ pub enum Unhealthy {
     },
     #[error("no answer from {server} within {} s", TIMEOUT.as_secs())]
     NoAnswer { server: SocketAddr },
-    #[error("{server} answered {code} (is this address in server.allow_clients?)")]
-    Refused {
+    #[error("{server} answered {code}")]
+    Wrong {
         server: SocketAddr,
         code: ResponseCode,
     },
 }
 
-/// Where a server running with `config` answers: its first listen address,
-/// or loopback on that port if it listens on every address.
-#[must_use]
-pub fn target(config: &crate::config::Config) -> SocketAddr {
-    let Some(listen) = config.server.listen.first() else {
-        return SocketAddr::from((Ipv4Addr::LOCALHOST, crate::config::DNS_PORT));
-    };
-    let address = listen.0;
-    match address.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => {
-            SocketAddr::from((Ipv4Addr::LOCALHOST, address.port()))
-        }
-        IpAddr::V6(ip) if ip.is_unspecified() => {
-            SocketAddr::from((Ipv6Addr::LOCALHOST, address.port()))
-        }
-        _ => address,
-    }
-}
-
-/// Ok when `server` answers `localhost A` with NOERROR within two seconds.
+/// Ok when a server at one of `targets` answers within two seconds. All are
+/// asked at once: an address the machine does not have (IPv6 may be switched
+/// off) says nothing about the server.
+///
+/// REFUSED is an answer too: the server is there, and does not answer this
+/// machine's queries (`server.allow_clients`).
 ///
 /// # Errors
-/// When no answer comes, or it is not NOERROR.
-pub fn check(server: SocketAddr) -> Result<(), Unhealthy> {
+/// When none answers, or the answer is another one: what is wrong with the
+/// first target.
+pub fn check(targets: &[SocketAddr]) -> Result<(), Unhealthy> {
+    let (tell, told) = mpsc::channel();
+    let mut unhealthy = Vec::new();
+    for (index, &server) in targets.iter().enumerate() {
+        let tell = tell.clone();
+        let asking = std::thread::Builder::new().spawn(move || {
+            // Nobody listens any more once another target answered.
+            let _ = tell.send((index, ask(server)));
+        });
+        if let Err(source) = asking {
+            unhealthy.push((index, Unhealthy::Socket { server, source }));
+        }
+    }
+    drop(tell);
+    for (index, answer) in told {
+        match answer {
+            Ok(()) => return Ok(()),
+            Err(error) => unhealthy.push((index, error)),
+        }
+    }
+    let first = unhealthy.into_iter().min_by_key(|(index, _)| *index);
+    Err(first.map_or(Unhealthy::NoTarget, |(_, error)| error))
+}
+
+/// Asks one server.
+fn ask(server: SocketAddr) -> Result<(), Unhealthy> {
     let socket_error = |source| Unhealthy::Socket { server, source };
     let any: IpAddr = match server {
         SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
@@ -90,8 +105,8 @@ pub fn check(server: SocketAddr) -> Result<(), Unhealthy> {
             continue;
         }
         return match answer.metadata.response_code {
-            ResponseCode::NoError => Ok(()),
-            code => Err(Unhealthy::Refused { server, code }),
+            ResponseCode::NoError | ResponseCode::Refused => Ok(()),
+            code => Err(Unhealthy::Wrong { server, code }),
         };
     }
 }
@@ -111,24 +126,29 @@ fn localhost_query() -> Message {
 mod tests {
     use super::*;
 
+    /// A server that answers one query with `code`.
+    fn answering(code: ResponseCode) -> SocketAddr {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 512];
+            let (len, from) = server.recv_from(&mut buffer).unwrap();
+            let query = Message::from_vec(&buffer[..len]).unwrap();
+            let mut answer = Message::response(query.metadata.id, OpCode::Query);
+            answer.metadata.response_code = code;
+            server.send_to(&answer.to_vec().unwrap(), from).unwrap();
+        });
+        address
+    }
+
     #[test]
-    fn a_server_that_answers_noerror_is_healthy_and_refused_is_not() {
+    fn a_server_that_answers_or_refuses_is_healthy() {
         for (code, healthy) in [
             (ResponseCode::NoError, true),
-            (ResponseCode::Refused, false),
+            (ResponseCode::Refused, true),
+            (ResponseCode::ServFail, false),
         ] {
-            let server = UdpSocket::bind("127.0.0.1:0").unwrap();
-            let address = server.local_addr().unwrap();
-            let answering = std::thread::spawn(move || {
-                let mut buffer = [0u8; 512];
-                let (len, from) = server.recv_from(&mut buffer).unwrap();
-                let query = Message::from_vec(&buffer[..len]).unwrap();
-                let mut answer = Message::response(query.metadata.id, OpCode::Query);
-                answer.metadata.response_code = code;
-                server.send_to(&answer.to_vec().unwrap(), from).unwrap();
-            });
-            assert_eq!(check(address).is_ok(), healthy);
-            answering.join().unwrap();
+            assert_eq!(check(&[answering(code)]).is_ok(), healthy, "{code}");
         }
     }
 
@@ -137,23 +157,25 @@ mod tests {
         let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
         let started = Instant::now();
         assert!(matches!(
-            check(silent.local_addr().unwrap()),
+            check(&[silent.local_addr().unwrap()]),
             Err(Unhealthy::NoAnswer { .. })
         ));
         assert!(started.elapsed() < TIMEOUT + Duration::from_secs(1));
+        assert!(matches!(check(&[]), Err(Unhealthy::NoTarget)));
     }
 
     #[test]
-    fn the_target_is_where_the_config_listens_with_loopback_for_a_wildcard() {
-        let target = |listen: &str| {
-            let config = crate::config::Config::parse(&format!(
-                "[server]\nlisten = [{listen}]\n[upstream]\nservers = [\"9.9.9.9\"]\n"
-            ))
-            .unwrap();
-            super::target(&config).to_string()
-        };
-        assert_eq!(target(r#""0.0.0.0:5353", "[::]:5353""#), "127.0.0.1:5353");
-        assert_eq!(target(r#""[::]""#), "[::1]:53");
-        assert_eq!(target(r#""192.168.1.5""#), "192.168.1.5:53");
+    fn one_answer_is_enough_and_the_first_target_is_the_one_reported() {
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let silent = silent.local_addr().unwrap();
+        let started = Instant::now();
+        check(&[silent, answering(ResponseCode::NoError)]).unwrap();
+        assert!(started.elapsed() < TIMEOUT, "without waiting for the other");
+
+        let error = check(&[silent, answering(ResponseCode::ServFail)]).unwrap_err();
+        assert!(
+            matches!(error, Unhealthy::NoAnswer { server } if server == silent),
+            "{error}"
+        );
     }
 }

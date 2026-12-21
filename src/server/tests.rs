@@ -7,6 +7,7 @@ use std::str::FromStr;
 use hickory_proto::op::{Message, Query, ResponseCode};
 use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{Name, RData, RecordType};
+use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 
 use super::*;
@@ -57,7 +58,7 @@ fn start_with(
         Arc::new(Policy::new(&config.policy_settings())),
         Upstream::new(&config.upstream).unwrap(),
     ));
-    let listeners = Listeners::bind(addresses).unwrap();
+    let listeners = Listeners::bind(&addresses.iter().copied().collect()).unwrap();
     let address = listeners.addresses()[0];
     let shutdown = CancellationToken::new();
     let task = tokio::spawn(serve(listeners, Arc::clone(&resolver), shutdown.clone()));
@@ -169,14 +170,23 @@ async fn tcp_answers_several_queries_on_one_connection_in_order() {
 }
 
 #[tokio::test]
-async fn clients_that_may_not_query_get_nothing_over_udp_and_a_closed_connection_over_tcp() {
+async fn a_client_that_may_not_query_gets_no_answer_over_udp_and_a_closed_connection_over_tcp() {
     let server = start("[server]\nallow_clients = [\"10.0.0.0/8\"]").await;
-    assert!(udp_ask(server.address, "nas.lan.").await.is_none());
+    // On this very machine, it is told so (the health check asks from here):
+    // the header, and nothing about the name. Others get nothing at all.
+    let refused = udp_ask(server.address, "nas.lan.").await.unwrap();
+    assert_eq!(refused.metadata.response_code, ResponseCode::Refused);
+    assert!(refused.queries.is_empty() && refused.answers.is_empty());
     assert_eq!(
         server.resolver.queries().count(Outcome::Refused),
         1,
-        "dropped unread, and counted all the same"
+        "refused unread, and counted all the same"
     );
+    // A response is never answered, or two servers could go on forever.
+    let mut response = query("nas.lan.");
+    response.metadata.message_type = hickory_proto::op::MessageType::Response;
+    let response = response.to_vec().unwrap();
+    assert!(udp_exchange(server.address, &response).await.is_none());
     let mut stream = TcpStream::connect(server.address).await.unwrap();
     assert!(closed(&mut stream).await);
     server.stop().await;

@@ -16,6 +16,7 @@ use serde::Deserialize;
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use url::Url;
 
+use crate::addresses::ListenAddresses;
 use crate::name::DomainName;
 use crate::rules::InlineRule;
 
@@ -25,6 +26,8 @@ pub const DEFAULT_PATH: &str = "/etc/zinkhole/config.toml";
 pub const MAX_FILE_SIZE: usize = 1024 * 1024;
 /// The port DNS uses when an address gives none.
 pub const DNS_PORT: u16 = 53;
+/// The most `upstream.max_in_flight` may be.
+pub const MAX_IN_FLIGHT: u32 = 1024;
 /// The HTTP port in the docs and the installers (ADR-0001).
 pub const HTTP_PORT: u16 = 5380;
 /// At most this many addresses per local record.
@@ -150,9 +153,8 @@ impl Config {
 
     /// The checks that involve more than one setting.
     fn validate(&self) -> Result<(), Error> {
-        if self.server.listen.is_empty() {
-            return Err(invalid("server.listen", "needs at least one address"));
-        }
+        let listen = self.server.listen_addresses();
+        check_listen("server.listen", &listen)?;
         if self.upstream.servers.is_empty() {
             return Err(invalid(
                 "upstream.servers",
@@ -164,7 +166,7 @@ impl Config {
         }
         for (i, server) in self.upstream.servers.iter().enumerate() {
             if let UpstreamServer::Plain(address) = server
-                && self.server.is_this_server(address.0)
+                && listen.reached_by(address.0)
             {
                 return Err(invalid(
                     format!("upstream.servers[{i}]"),
@@ -183,26 +185,16 @@ impl Config {
             ));
         }
         if let Some(http) = &self.http {
-            if http.listen.is_empty() {
-                return Err(invalid("http.listen", "needs at least one address"));
-            }
-            for address in &http.listen {
-                if let Some(dns) = self
-                    .server
-                    .listen
-                    .iter()
-                    .find(|dns| same_listener(address.0, dns.0))
-                {
-                    return Err(invalid(
-                        "http.listen",
-                        format!(
-                            "{} takes port {} from server.listen ({})",
-                            address.0,
-                            address.0.port(),
-                            dns.0
-                        ),
-                    ));
-                }
+            let http = http.listen_addresses();
+            check_listen("http.listen", &http)?;
+            if let Some((address, dns)) = http.clash_with(&listen) {
+                return Err(invalid(
+                    "http.listen",
+                    format!(
+                        "{address} takes port {} from server.listen ({dns})",
+                        address.port()
+                    ),
+                ));
             }
         }
         match &self.sync {
@@ -230,10 +222,18 @@ fn first_repeat<T: PartialEq>(items: &[T]) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
-/// Two listeners clash when they take the same port on the same address, or
-/// one of them on every address.
-fn same_listener(a: SocketAddr, b: SocketAddr) -> bool {
-    a.port() == b.port() && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
+/// The addresses at `key` can all be bound, and there is one.
+fn check_listen(key: &str, addresses: &ListenAddresses) -> Result<(), Error> {
+    if addresses.iter().next().is_none() {
+        return Err(invalid(key, "needs at least one address"));
+    }
+    if let Some((index, earlier)) = addresses.clash() {
+        return Err(invalid(
+            format!("{key}[{index}]"),
+            format!("{earlier} in the same list takes this address already"),
+        ));
+    }
+    Ok(())
 }
 
 /// Everything the Policy is built from: what an origin serves its replicas,
@@ -276,7 +276,10 @@ impl Server {
     /// What parsing `settings` cannot tell, wherever they come from: no
     /// source is listed twice, and no forwarded zone sends its queries to
     /// this server.
-    fn check_settings(&self, settings: &PolicySettings) -> Result<(), Error> {
+    ///
+    /// # Errors
+    /// The first setting that is wrong.
+    pub fn check_settings(&self, settings: &PolicySettings) -> Result<(), Error> {
         let PolicySettings { blocking, local } = settings;
         for (key, sources) in [
             ("blocking.lists", &blocking.lists),
@@ -286,8 +289,9 @@ impl Server {
                 return Err(invalid(format!("{key}[{i}]"), "is listed twice"));
             }
         }
+        let listen = self.listen_addresses();
         for (zone, server) in &local.forward {
-            if self.is_this_server(server.0) {
+            if listen.reached_by(server.0) {
                 return Err(invalid(
                     format!("local.forward.\"{zone}\""),
                     format!(
@@ -300,15 +304,10 @@ impl Server {
         Ok(())
     }
 
-    /// True if queries sent to `target` would reach this server.
-    fn is_this_server(&self, target: SocketAddr) -> bool {
-        self.listen.iter().any(|listen| {
-            let listen = listen.0;
-            listen.port() == target.port()
-                && (listen.ip() == target.ip()
-                    || (listen.ip().is_unspecified()
-                        && (target.ip().is_loopback() || target.ip().is_unspecified())))
-        })
+    /// The addresses in `listen`.
+    #[must_use]
+    pub fn listen_addresses(&self) -> ListenAddresses {
+        self.listen.iter().map(|address| address.0).collect()
     }
 }
 
@@ -356,7 +355,7 @@ pub struct Upstream {
     /// Upstream exchanges at once; a cache miss beyond that is SERVFAIL.
     #[serde(
         default = "default_max_in_flight",
-        deserialize_with = "ranged::<_, 1, 1024>"
+        deserialize_with = "ranged::<_, 1, MAX_IN_FLIGHT>"
     )]
     pub max_in_flight: u32,
     /// Who checks DNSSEC signatures on upstream answers.
@@ -667,6 +666,14 @@ pub enum LogFormat {
 pub struct Http {
     /// `GET /metrics`, and `GET /sync` on an origin (ADR-0001).
     pub listen: Vec<HttpAddr>,
+}
+
+impl Http {
+    /// The addresses in `listen`.
+    #[must_use]
+    pub fn listen_addresses(&self) -> ListenAddresses {
+        self.listen.iter().map(|address| address.0).collect()
+    }
 }
 
 /// What an instance is to sync.
@@ -1393,6 +1400,41 @@ servers = [
         parse(&format!(
             "[server]\nlisten = [\"10.0.0.1:53\"]\n{UPSTREAM}[http]\nlisten = [\"10.0.0.2:53\"]\n"
         ));
+    }
+
+    #[test]
+    fn listen_addresses_that_cannot_both_be_bound_are_an_error() {
+        for (listen, fragment) in [
+            (
+                r#""0.0.0.0:53", "127.0.0.1:53""#,
+                "server.listen[1]: 0.0.0.0:53",
+            ),
+            (
+                r#""10.0.0.1", "10.0.0.2", "10.0.0.1:53""#,
+                "server.listen[2]: 10.0.0.1:53",
+            ),
+        ] {
+            expect_error(
+                &format!("[server]\nlisten = [{listen}]\n{UPSTREAM}"),
+                fragment,
+            );
+        }
+        expect_error(
+            &format!("{UPSTREAM}[http]\nlisten = [\"0.0.0.0:80\", \"10.0.0.1:80\"]\n"),
+            "http.listen[1]: 0.0.0.0:80",
+        );
+        parse(&format!(
+            "[server]\nlisten = [\"0.0.0.0\", \"[::]\"]\n{UPSTREAM}"
+        ));
+    }
+
+    #[test]
+    fn an_upstream_server_beside_this_one_on_another_loopback_address_is_fine() {
+        parse("[server]\nlisten = [\"0.0.0.0:53\"]\n[upstream]\nservers = [\"[::1]:53\"]\n");
+        expect_error(
+            "[server]\nlisten = [\"[::]:53\"]\n[upstream]\nservers = [\"127.0.0.1:53\"]\n",
+            "this server itself",
+        );
     }
 
     #[test]

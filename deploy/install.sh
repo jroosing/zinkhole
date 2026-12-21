@@ -17,7 +17,7 @@
 # (kept as it is, unless --config) is checked with the new binary first, and
 # nothing changes if it is rejected. The service is then restarted, and the
 # installer waits until it answers; if it does not within 15 seconds, the
-# previous binary is put back.
+# previous binary and config are put back.
 # The Proxmox installer and `update` (deploy/proxmox/) install through this
 # script, so starting and checking the service is written here only.
 
@@ -95,8 +95,8 @@ openrc)
 *) die "--init must be systemd or openrc" ;;
 esac
 
-# True once zinkhole answers where its config says it listens (the first
-# server.listen address, loopback for a wildcard), within 15 seconds.
+# True once zinkhole answers where its config says it listens, within 15
+# seconds.
 answers() {
 	deadline=$(($(date +%s) + 15))
 	while [ "$(date +%s)" -lt "$deadline" ]; do
@@ -112,16 +112,22 @@ restart_and_wait() {
 	echo "zinkhole $(/usr/local/bin/zinkhole --version | cut -d' ' -f2) is running"
 }
 
-# The binary that was installed before this run, while it runs.
+# What was installed before this run, kept while it runs: the binary, and the
+# config if --config replaces it. In a directory only root can enter (the
+# config can hold the sync secret).
 previous=""
 
-# The new binary did not answer: back to the previous one, if there was one.
+# The new binary did not answer: back to the previous one, if there was one,
+# with the config it ran with.
 roll_back() {
-	if [ -z "$previous" ]; then
+	if [ ! -e "$previous/zinkhole" ]; then
 		die "zinkhole did not answer within 15 seconds; the log may say why ($logs)"
 	fi
 	echo "error: the new zinkhole did not answer within 15 seconds; putting the previous one back" >&2
-	install -m 755 "$previous" /usr/local/bin/zinkhole
+	install -m 755 "$previous/zinkhole" /usr/local/bin/zinkhole
+	if [ -e "$previous/config.toml" ]; then
+		cp -p "$previous/config.toml" /etc/zinkhole/config.toml
+	fi
 	if restart_and_wait >&2; then
 		die "the new zinkhole did not start; the previous one is running again (the log may say why: $logs)"
 	fi
@@ -135,10 +141,13 @@ install_zinkhole() {
 	if [ -e "$checked" ]; then
 		"$binary" check -c "$checked" || die "the new zinkhole rejects $checked; nothing was changed"
 	fi
+	previous=$(mktemp -d)
+	trap 'rm -rf "$previous"' EXIT
 	if [ -x /usr/local/bin/zinkhole ]; then
-		previous=$(mktemp)
-		trap 'rm -f "$previous"' EXIT
-		cp -p /usr/local/bin/zinkhole "$previous"
+		cp -p /usr/local/bin/zinkhole "$previous/zinkhole"
+	fi
+	if [ -n "$config_file" ] && [ -e /etc/zinkhole/config.toml ]; then
+		cp -p /etc/zinkhole/config.toml "$previous/config.toml"
 	fi
 	# The binary carries its own root certificates: no CA bundle needed.
 	install -m 755 "$binary" /usr/local/bin/zinkhole

@@ -3,7 +3,10 @@
 //! this module moves bytes and keeps clients from hogging connections:
 //!
 //! - UDP queries larger than any real query are dropped, and so are those
-//!   from clients that may not query, before anything is done for them.
+//!   from clients that may not query, before anything is done for them. Only
+//!   a client on this very machine is told REFUSED, so the health check
+//!   learns that the server is there; anyone else's address is unproven.
+//! - UDP answers leave from the address the query was sent to.
 //! - So many UDP queries are worked on at once; the next ones wait in the
 //!   socket's buffer, and the system drops what does not fit there.
 //! - TCP connections from clients that may not query are closed at once, so
@@ -21,24 +24,29 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::clients;
+use hickory_proto::op::ResponseCode;
+
+use crate::addresses::{ListenAddress, ListenAddresses};
+use crate::config::MAX_IN_FLIGHT;
 use crate::listen::{self, Admitted, BindError, Limits, Unbound};
 use crate::lookups::{Forwarder, MAX_WAITING};
 use crate::resolver::{Resolver, Transport};
+use crate::udp::{self, Peer, UdpListener};
+use crate::{answer, clients};
 
 /// Larger queries are dropped; real ones are well under 512 bytes.
 pub const MAX_QUERY_LEN: usize = 4096;
 /// UDP queries worked on at once, over all listeners: without a limit, a flood
 /// of queries would fill the memory. Fewer than these can be waiting for an
-/// upstream server (`upstream.max_in_flight`, at most 1024, and
+/// upstream server (`upstream.max_in_flight`, at most [`MAX_IN_FLIGHT`], and
 /// [`MAX_WAITING`]), so there is always room for queries that need none.
 const UDP_QUERIES: usize = 2048;
-const _: () = assert!(UDP_QUERIES > 1024 + MAX_WAITING);
+const _: () = assert!(UDP_QUERIES > MAX_IN_FLIGHT as usize + MAX_WAITING);
 /// TCP connections served at once, over all listeners.
 const TCP_CONNECTIONS: usize = 16;
 /// Of those, the most one client address may hold.
@@ -68,17 +76,20 @@ impl Listeners {
     ///
     /// An address cannot be bound, or none is left after skipping IPv6
     /// addresses on a system without IPv6.
-    pub fn bind(addresses: &[SocketAddr]) -> Result<Listeners, BindError> {
-        let bound = listen::bind_each(addresses, |address, ipv6_only| {
-            let udp = listen::bind_udp(address, ipv6_only)
-                .map_err(|why| Unbound::new(address, "udp", why))?;
+    pub fn bind(addresses: &ListenAddresses) -> Result<Listeners, BindError> {
+        let bound = listen::bind_each(addresses, |listen| {
+            let address = listen.address;
+            let udp = listen::bind_udp(listen).map_err(|why| Unbound::new(address, "udp", why))?;
             let bound = udp
                 .local_addr()
                 .map_err(|error| Unbound::failed(address, "udp", error))?;
             // The UDP socket is there, so IPv6 is: no TCP listener beside it
             // is an error, never a reason to skip the address.
-            let tcp = listen::bind_tcp(bound, ipv6_only)
-                .map_err(|why| Unbound::failed(bound, "tcp", why.into_error()))?;
+            let tcp = listen::bind_tcp(ListenAddress {
+                address: bound,
+                ..listen
+            })
+            .map_err(|why| Unbound::failed(bound, "tcp", why.into_error()))?;
             Ok((udp, tcp))
         })?;
         let (udp, tcp) = bound.into_iter().unzip();
@@ -110,7 +121,7 @@ pub async fn serve<F: Forwarder + 'static>(
     let udp = listeners
         .udp
         .into_iter()
-        .map(|socket| UdpSocket::from_std(socket).map(Arc::new))
+        .map(|socket| UdpListener::new(socket).map(Arc::new))
         .collect::<io::Result<Vec<_>>>()?;
     let tcp = listeners
         .tcp
@@ -145,21 +156,19 @@ pub async fn serve<F: Forwarder + 'static>(
 }
 
 async fn serve_udp<F: Forwarder + 'static>(
-    socket: Arc<UdpSocket>,
+    socket: Arc<UdpListener>,
     resolver: Arc<Resolver<F>>,
     places: Arc<Semaphore>,
     tasks: TaskTracker,
     shutdown: CancellationToken,
 ) {
-    // One byte more than the largest query, to tell a query that fits from
-    // one the socket cut short.
-    let mut buffer = vec![0u8; MAX_QUERY_LEN + 1];
+    let mut buffer = vec![0u8; udp::BUFFER_LEN];
     loop {
         let received = tokio::select! {
             () = shutdown.cancelled() => return,
-            received = socket.recv_from(&mut buffer) => received,
+            received = socket.receive(&mut buffer) => received,
         };
-        let (len, from) = match received {
+        let (peer, queries) = match received {
             Ok(received) => received,
             Err(error) => {
                 tracing::debug!(%error, "udp receive failed");
@@ -167,34 +176,43 @@ async fn serve_udp<F: Forwarder + 'static>(
                 continue;
             }
         };
-        let Some(query) = buffer.get(..len).filter(|_| len <= MAX_QUERY_LEN) else {
-            continue;
-        };
-        let client = clients::client(from);
-        // Before anything is done for it: a flood from clients that may not
-        // query costs neither a copy nor a task per packet.
-        if resolver.drops_unread(client) {
-            continue;
-        }
-        // The places are never closed: an error means the server is stopping.
-        let place = tokio::select! {
-            () = shutdown.cancelled() => return,
-            place = Arc::clone(&places).acquire_owned() => match place {
-                Ok(place) => place,
-                Err(_) => return,
-            },
-        };
-        let query = query.to_vec();
-        let (socket, resolver) = (Arc::clone(&socket), Arc::clone(&resolver));
-        tasks.spawn(shutdown.clone().run_until_cancelled_owned(async move {
-            let reply = resolver.handle(&query, client, Transport::Udp).await;
-            if let Some(response) = reply.response
-                && let Err(error) = socket.send_to(&response, from).await
-            {
-                tracing::debug!(%from, %error, "udp send failed");
+        let client = clients::client(peer.from);
+        for query in queries.filter(|query| query.len() <= MAX_QUERY_LEN) {
+            // Before anything is done for it: a flood from clients that may
+            // not query costs neither a copy nor a task per packet.
+            if resolver.refuses_unread(client) {
+                if peer.is_this_machine()
+                    && let Some(refused) = answer::header_only(query, ResponseCode::Refused)
+                {
+                    send(&socket, &refused, peer).await;
+                }
+                continue;
             }
-            drop(place);
-        }));
+            // The places are never closed: an error means the server is
+            // stopping.
+            let place = tokio::select! {
+                () = shutdown.cancelled() => return,
+                place = Arc::clone(&places).acquire_owned() => match place {
+                    Ok(place) => place,
+                    Err(_) => return,
+                },
+            };
+            let query = query.to_vec();
+            let (socket, resolver) = (Arc::clone(&socket), Arc::clone(&resolver));
+            tasks.spawn(shutdown.clone().run_until_cancelled_owned(async move {
+                let reply = resolver.handle(&query, client, Transport::Udp).await;
+                if let Some(response) = reply.response {
+                    send(&socket, &response, peer).await;
+                }
+                drop(place);
+            }));
+        }
+    }
+}
+
+async fn send(socket: &UdpListener, response: &[u8], peer: Peer) {
+    if let Err(error) = socket.reply(response, peer).await {
+        tracing::debug!(from = %peer.from, %error, "udp send failed");
     }
 }
 

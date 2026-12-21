@@ -1,6 +1,6 @@
 //! Sealing, and an origin and a replica over loopback.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt as _;
 
 use serde::Deserialize;
@@ -65,7 +65,6 @@ fn an_answer_cannot_be_replayed_to_another_request_or_its_etag_altered() {
     let origin = Origin::new(
         &secret(1),
         &settings("[blocking]\nblock = [\"ads.example\"]\n"),
-        Arc::default(),
     )
     .unwrap();
     let nonce = [7u8; NONCE_LEN];
@@ -93,7 +92,6 @@ fn the_origin_answers_only_requests_that_prove_the_secret() {
     let origin = Origin::new(
         &secret(1),
         &settings("[blocking]\nblock = [\"ads.example\"]\n"),
-        Arc::default(),
     )
     .unwrap();
     let keys = Keys::new(&secret(1));
@@ -139,7 +137,6 @@ fn unchanged_counts_only_for_the_settings_a_replica_has() {
     let origin = Origin::new(
         &secret(1),
         &settings("[blocking]\nblock = [\"ads.example\"]\n"),
-        Arc::default(),
     )
     .unwrap();
     let keys = Keys::new(&secret(1));
@@ -158,7 +155,7 @@ fn unchanged_counts_only_for_the_settings_a_replica_has() {
 
     assert_eq!(
         opened(&keys, &nonce, Some(&current), etag.clone(), &sealed).unwrap(),
-        Fetched::Unchanged
+        None
     );
     for have in [None, Some("\"older\"")] {
         let error = opened(&keys, &nonce, have, etag.clone(), &sealed).unwrap_err();
@@ -169,7 +166,6 @@ fn unchanged_counts_only_for_the_settings_a_replica_has() {
 struct Running {
     url: Url,
     origin: Arc<Origin>,
-    metrics: Arc<metrics::State>,
     shutdown: CancellationToken,
 }
 
@@ -180,10 +176,9 @@ impl Drop for Running {
 }
 
 fn start_origin(secret_byte: u8, toml: &str) -> Running {
-    let metrics = Arc::new(metrics::State::new(config::Role::Origin));
-    let origin =
-        Arc::new(Origin::new(&secret(secret_byte), &settings(toml), Arc::clone(&metrics)).unwrap());
-    let listeners = HttpListeners::bind(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]).unwrap();
+    let origin = Arc::new(Origin::new(&secret(secret_byte), &settings(toml)).unwrap());
+    let listeners =
+        HttpListeners::bind(&std::iter::once((Ipv4Addr::LOCALHOST, 0).into()).collect()).unwrap();
     let url = Url::parse(&format!("http://{}", listeners.addresses()[0])).unwrap();
     let shutdown = CancellationToken::new();
     tokio::spawn(http::serve(
@@ -195,7 +190,6 @@ fn start_origin(secret_byte: u8, toml: &str) -> Running {
     Running {
         url,
         origin,
-        metrics,
         shutdown,
     }
 }
@@ -208,36 +202,33 @@ fn replica(url: &Url, secret_byte: u8, dir: &Path) -> Replica {
 async fn a_replica_fetches_the_settings_then_unchanged_until_they_change() {
     let running = start_origin(1, "[blocking]\nblock = [\"ads.example\"]\n");
     let dir = tempfile::tempdir().unwrap();
-    let replica = replica(&running.url, 1, dir.path());
+    let mut replica = replica(&running.url, 1, dir.path());
 
-    let Fetched::Changed(first) = replica.fetch(None).await.unwrap() else {
-        panic!("settings expected")
-    };
+    let first = replica.fetch().await.unwrap().expect("settings");
     assert_eq!(
         settings(&first.text),
         settings("[blocking]\nblock = [\"ads.example\"]\n")
     );
-    assert_eq!(
-        replica.fetch(Some(&first.etag)).await.unwrap(),
-        Fetched::Unchanged
-    );
+    assert_eq!(replica.fetch().await.unwrap(), None);
 
     running
         .origin
         .publish(&settings("[blocking]\nblock = [\"tracker.example\"]\n"))
         .unwrap();
-    let Fetched::Changed(second) = replica.fetch(Some(&first.etag)).await.unwrap() else {
-        panic!()
-    };
+    let second = replica.fetch().await.unwrap().expect("new settings");
     assert_ne!(second.etag, first.etag);
     assert!(second.text.contains("tracker.example"));
 
-    let replicas = metrics::render_state(&running.metrics);
-    assert!(
-        replicas
-            .contains("zinkhole_sync_replica_last_fetch_timestamp_seconds{replica=\"127.0.0.1\"}"),
-        "{replicas}"
+    let replicas = running.origin.replicas();
+    assert_eq!(
+        replicas.keys().collect::<Vec<_>>(),
+        [&IpAddr::from(Ipv4Addr::LOCALHOST)]
     );
+
+    // A replica that starts from settings it saved fetches only others.
+    let mut started = self::replica(&running.url, 1, dir.path());
+    started.start_from(&second);
+    assert_eq!(started.fetch().await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -245,7 +236,7 @@ async fn a_replica_with_another_secret_is_refused_and_does_not_count_as_one() {
     let running = start_origin(1, "");
     let dir = tempfile::tempdir().unwrap();
     let error = replica(&running.url, 2, dir.path())
-        .fetch(None)
+        .fetch()
         .await
         .unwrap_err();
     assert!(matches!(error, SyncError::Refused), "{error}");
@@ -263,11 +254,7 @@ async fn a_replica_with_another_secret_is_refused_and_does_not_count_as_one() {
     assert!(response.headers().get(header::ETAG).is_none());
     assert_eq!(response.bytes().await.unwrap().len(), 0);
 
-    let metrics = metrics::render_state(&running.metrics);
-    assert!(
-        !metrics.contains("zinkhole_sync_replica_last_fetch_timestamp_seconds{"),
-        "{metrics}"
-    );
+    assert!(running.origin.replicas().is_empty());
 }
 
 #[tokio::test]
@@ -288,15 +275,16 @@ async fn the_origin_wants_a_nonce() {
 fn the_state_file_is_sealed_owner_only_and_checked() {
     let dir = tempfile::tempdir().unwrap();
     let url = Url::parse("http://127.0.0.1:1").unwrap();
-    let replica = replica(&url, 1, dir.path());
+    let mut replica = replica(&url, 1, dir.path());
     assert!(replica.load_state().unwrap().is_none());
 
     let synced = Synced {
         etag: "\"abc\"".to_owned(),
         text: "[blocking]\nblock = [\"ads.example\"]\n".to_owned(),
     };
-    replica.save_state(&synced).unwrap();
-    assert_eq!(replica.load_state().unwrap(), Some(synced.clone()));
+    replica.accept(synced.clone());
+    replica.save().unwrap();
+    assert_eq!(replica.load_state().unwrap(), Some(synced));
     let file = replica.state_file();
     assert_eq!(
         fs::metadata(file).unwrap().permissions().mode() & 0o777,
@@ -318,12 +306,12 @@ fn the_state_file_is_sealed_owner_only_and_checked() {
 }
 
 #[test]
-fn a_state_dir_that_cannot_be_written_is_found_at_start_and_on_save() {
+fn settings_that_cannot_be_saved_are_saved_as_soon_as_they_can() {
     let dir = tempfile::tempdir().unwrap();
     let url = Url::parse("http://127.0.0.1:1").unwrap();
     assert!(
         replica(&url, 1, &dir.path().join("new/state"))
-            .check_state_dir()
+            .save()
             .is_ok(),
         "created"
     );
@@ -331,13 +319,40 @@ fn a_state_dir_that_cannot_be_written_is_found_at_start_and_on_save() {
     // A file where the directory should be.
     let blocked = dir.path().join("blocked");
     fs::write(&blocked, "").unwrap();
-    let stuck = replica(&url, 1, &blocked.join("state"));
-    assert!(stuck.check_state_dir().is_err());
+    let mut stuck = replica(&url, 1, &blocked.join("state"));
+    assert!(stuck.save().is_err(), "found out with nothing to save yet");
     let synced = Synced {
         etag: "\"e\"".to_owned(),
         text: String::new(),
     };
-    assert!(stuck.save_state(&synced).is_err());
+    stuck.accept(synced.clone());
+    assert!(stuck.save().is_err());
+    assert!(stuck.save().is_err(), "tried again");
+    fs::remove_file(&blocked).unwrap();
+    fs::create_dir_all(blocked.join("state")).unwrap();
+    stuck.save().unwrap();
+    assert_eq!(stuck.load_state().unwrap(), Some(synced));
+
+    // Saved: nothing is written again.
+    fs::remove_file(stuck.state_file()).unwrap();
+    stuck.save().unwrap();
+    assert!(!stuck.state_file().exists());
+}
+
+#[test]
+fn an_origin_remembers_only_so_many_replicas() {
+    let origin = Origin::new(&secret(1), &PolicySettings::default()).unwrap();
+    let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+    let replica = |n: u8| IpAddr::from([10, 0, 0, n]);
+    for n in 0..64 {
+        origin.fetched_by(replica(n), at(n.into()));
+    }
+    origin.fetched_by(replica(0), at(100));
+    origin.fetched_by(replica(200), at(101));
+    let replicas = origin.replicas();
+    assert_eq!(replicas.len(), MAX_REPLICAS);
+    assert!(!replicas.contains_key(&replica(1)), "the one longest ago");
+    assert_eq!(replicas.get(&replica(0)), Some(&at(100)));
 }
 
 #[test]
@@ -345,7 +360,6 @@ fn an_origin_never_serves_more_than_replicas_accept() {
     let origin = Origin::new(
         &secret(1),
         &settings("[blocking]\nblock = [\"ads.example\"]\n"),
-        Arc::default(),
     )
     .unwrap();
     // Long enough to pass as rules, too long once written out.

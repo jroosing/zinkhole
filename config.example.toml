@@ -8,8 +8,8 @@
 # Where to answer DNS, over UDP and TCP. An address without a port uses 53.
 listen = ["0.0.0.0:53", "[::]:53"]
 # Only clients in these networks are answered (a network or a single address).
-# Others are dropped over UDP, and their TCP connections closed. The default covers
-# loopback, private, link-local and CGNAT ranges.
+# Others are dropped over UDP, and their TCP connections closed. The health check
+# works without this machine in the list. The default covers loopback, private, link-local and CGNAT ranges.
 allow_clients = [
   "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
   "169.254.0.0/16", "100.64.0.0/10", "::1/128", "fc00::/7", "fe80::/10",
@@ -100,8 +100,8 @@ private_names = "nxdomain"
 # "1.168.192.in-addr.arpa" = "192.168.1.1"
 
 [log]
-# "error", "warn", "info" or "debug". The level and the query log change on
-# a reload; the format needs a restart.
+# "error", "warn", "info" or "debug"; the query log does not depend on it. Both
+# change on a reload; the format needs a restart.
 level = "info"
 # "text" or "json".
 format = "text"

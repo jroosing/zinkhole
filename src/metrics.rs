@@ -1,15 +1,14 @@
-//! The Metrics: counters kept while running, and their Prometheus text
-//! exposition at `GET /metrics` (ADR-0001). Kept in memory only; a restart
-//! starts them from zero.
+//! The Metrics (ADR-0001): the counters and status types the parts of an
+//! instance keep, each its own, and the Prometheus text exposition of them.
+//! Kept in memory only; a restart starts them from zero.
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::config::Role;
 use crate::lists::{self, Lists, LoadedSource};
 use crate::policy::Counts;
 use crate::resolver::Outcome;
@@ -110,103 +109,34 @@ impl HistogramSnapshot {
     }
 }
 
-/// What the instance did that is neither a query nor part of the Policy,
-/// as times since the Unix epoch in seconds (0: not yet).
-#[derive(Debug)]
-pub struct State {
-    started: u64,
-    last_complete_load: AtomicU64,
-    next_load: AtomicU64,
-    role: Role,
-    /// On a replica.
-    last_sync: AtomicU64,
-    sync_failures_in_a_row: AtomicU64,
-    /// On a replica: whether the synced settings can be saved.
-    saves_work: AtomicBool,
-    /// On a replica: whether it refuses the settings its origin serves.
-    sync_rejected: AtomicBool,
-    /// On an origin: when each replica last fetched the settings.
-    replicas: Mutex<BTreeMap<IpAddr, u64>>,
+/// When the lists load.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RefreshStatus {
+    /// When complete lists were last put in force.
+    pub last_complete_load: Option<SystemTime>,
+    /// None while a load runs, and with none scheduled.
+    pub next_load: Option<SystemTime>,
 }
 
-/// Replicas an origin keeps track of; the one heard from longest ago makes
-/// room for a new one.
-const MAX_REPLICAS: usize = 64;
-
-impl Default for State {
-    fn default() -> Self {
-        State::new(Role::Alone)
-    }
+/// How syncing goes: what there is to say depends on the sync role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncStatus {
+    Alone,
+    /// When each replica last fetched the settings.
+    Origin(BTreeMap<IpAddr, SystemTime>),
+    Replica(ReplicaStatus),
 }
 
-impl State {
-    #[must_use]
-    pub fn new(role: Role) -> State {
-        State {
-            started: unix_seconds(SystemTime::now()),
-            last_complete_load: AtomicU64::new(0),
-            next_load: AtomicU64::new(0),
-            role,
-            last_sync: AtomicU64::new(0),
-            sync_failures_in_a_row: AtomicU64::new(0),
-            saves_work: AtomicBool::new(true),
-            sync_rejected: AtomicBool::new(false),
-            replicas: Mutex::new(BTreeMap::new()),
-        }
-    }
-
-    /// A replica synced at `at`.
-    pub fn synced(&self, at: SystemTime) {
-        self.last_sync.store(unix_seconds(at), Ordering::Relaxed);
-        self.sync_failures_in_a_row.store(0, Ordering::Relaxed);
-        self.sync_rejected.store(false, Ordering::Relaxed);
-    }
-
-    /// A replica reached its origin, but refuses the settings it serves:
-    /// not a failed sync, and not a successful one either.
-    pub fn sync_rejected(&self) {
-        self.sync_failures_in_a_row.store(0, Ordering::Relaxed);
-        self.sync_rejected.store(true, Ordering::Relaxed);
-    }
-
-    /// Whether a replica could save its synced settings (or, at start,
-    /// write where it saves them).
-    pub fn state_file(&self, ok: bool) {
-        self.saves_work.store(ok, Ordering::Relaxed);
-    }
-
-    /// A replica's sync failed.
-    pub fn sync_failed(&self) {
-        self.sync_failures_in_a_row.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// The origin served its settings to `replica` at `at`.
-    pub fn fetched_by(&self, replica: IpAddr, at: SystemTime) {
-        let mut replicas = self.replicas.lock().unwrap_or_else(PoisonError::into_inner);
-        if replicas.len() >= MAX_REPLICAS && !replicas.contains_key(&replica) {
-            let oldest = replicas
-                .iter()
-                .min_by_key(|(_, at)| **at)
-                .map(|(ip, _)| *ip);
-            if let Some(oldest) = oldest {
-                replicas.remove(&oldest);
-            }
-        }
-        replicas.insert(replica, unix_seconds(at));
-    }
-
-    /// Complete lists were put in force at `at`.
-    pub fn complete_load(&self, at: SystemTime) {
-        self.last_complete_load
-            .store(unix_seconds(at), Ordering::Relaxed);
-    }
-
-    /// When the next list load is due; None while one runs, or with none
-    /// scheduled.
-    pub fn next_load(&self, at: Option<SystemTime>) {
-        self.next_load
-            .store(at.map_or(0, unix_seconds), Ordering::Relaxed);
-    }
+/// How a replica's syncing goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplicaStatus {
+    /// When it last had the settings its origin serves in force.
+    pub last_sync: Option<SystemTime>,
+    pub failures_in_a_row: u64,
+    /// It reaches its origin, but refuses the settings served there.
+    pub rejected: bool,
+    /// What it has in force is saved, or can be.
+    pub saved: bool,
 }
 
 fn unix_seconds(at: SystemTime) -> u64 {
@@ -228,12 +158,14 @@ pub struct ServerMetrics {
 /// Everything shown at one scrape.
 #[derive(Debug)]
 pub struct Snapshot<'a> {
+    pub started: SystemTime,
     pub queries: &'a Queries,
     pub upstream: Vec<ServerMetrics>,
     pub counts: Counts,
     pub cache_entries: u64,
     pub lists: Arc<Lists>,
-    pub state: &'a State,
+    pub refresh: RefreshStatus,
+    pub sync: SyncStatus,
 }
 
 /// `snapshot` in the Prometheus text format (version 0.0.4).
@@ -251,7 +183,11 @@ pub fn render(snapshot: &Snapshot<'_>) -> String {
         "gauge",
         "When the instance started, in seconds since the Unix epoch.",
     );
-    out.sample("zinkhole_start_time_seconds", &[], snapshot.state.started);
+    out.sample(
+        "zinkhole_start_time_seconds",
+        &[],
+        unix_seconds(snapshot.started),
+    );
 
     out.family(
         "zinkhole_queries_total",
@@ -295,23 +231,9 @@ pub fn render(snapshot: &Snapshot<'_>) -> String {
         out.sample(name, &[], value);
     }
 
-    render_lists(&mut out, &snapshot.lists, snapshot.state);
-    render_sync(&mut out, snapshot.state);
+    render_lists(&mut out, &snapshot.lists, snapshot.refresh);
+    render_sync(&mut out, &snapshot.sync);
     out.text
-}
-
-/// The exposition of an instance that did nothing but what `state` says, for
-/// tests.
-#[cfg(test)]
-pub(crate) fn render_state(state: &State) -> String {
-    render(&Snapshot {
-        queries: &Queries::default(),
-        upstream: Vec::new(),
-        counts: Counts::default(),
-        cache_entries: 0,
-        lists: Arc::new(Lists::empty()),
-        state,
-    })
 }
 
 fn render_upstream(out: &mut Exposition, servers: &[ServerMetrics]) {
@@ -350,7 +272,7 @@ fn render_upstream(out: &mut Exposition, servers: &[ServerMetrics]) {
     out.family(
         "zinkhole_upstream_failures_total",
         "counter",
-        "Upstream exchanges that failed: a timeout, a connection error, a malformed answer or REFUSED.",
+        "Upstream exchanges that failed: a timeout, a connection error, a malformed answer, or a code such as REFUSED or FORMERR.",
     );
     for server in servers {
         out.sample(
@@ -373,7 +295,7 @@ fn render_upstream(out: &mut Exposition, servers: &[ServerMetrics]) {
     }
 }
 
-fn render_lists(out: &mut Exposition, in_force: &Lists, state: &State) {
+fn render_lists(out: &mut Exposition, in_force: &Lists, refresh: RefreshStatus) {
     out.family(
         "zinkhole_list_loaded",
         "gauge",
@@ -396,36 +318,35 @@ fn render_lists(out: &mut Exposition, in_force: &Lists, state: &State) {
         (
             "zinkhole_lists_last_complete_load_timestamp_seconds",
             "When complete lists were last put in force, in seconds since the Unix epoch.",
-            state.last_complete_load.load(Ordering::Relaxed),
+            refresh.last_complete_load,
         ),
         (
             "zinkhole_lists_next_load_timestamp_seconds",
             "When the lists load next, in seconds since the Unix epoch.",
-            state.next_load.load(Ordering::Relaxed),
+            refresh.next_load,
         ),
     ];
     for (name, help, at) in times {
         out.family(name, "gauge", help);
         // Not yet, or not scheduled: no sample rather than a fake time.
-        if at > 0 {
-            out.sample(name, &[], at);
+        if let Some(at) = at {
+            out.sample(name, &[], unix_seconds(at));
         }
     }
 }
 
-fn render_sync(out: &mut Exposition, state: &State) {
-    match state.role {
-        Role::Alone => {}
-        Role::Replica => {
+fn render_sync(out: &mut Exposition, status: &SyncStatus) {
+    match status {
+        SyncStatus::Alone => {}
+        SyncStatus::Replica(replica) => {
             const LAST: &str = "zinkhole_sync_last_success_timestamp_seconds";
             out.family(
                 LAST,
                 "gauge",
                 "When this replica last synced with its origin, in seconds since the Unix epoch.",
             );
-            let last = state.last_sync.load(Ordering::Relaxed);
-            if last > 0 {
-                out.sample(LAST, &[], last);
+            if let Some(at) = replica.last_sync {
+                out.sample(LAST, &[], unix_seconds(at));
             }
             out.family(
                 "zinkhole_sync_failures_in_a_row",
@@ -435,42 +356,34 @@ fn render_sync(out: &mut Exposition, state: &State) {
             out.sample(
                 "zinkhole_sync_failures_in_a_row",
                 &[],
-                state.sync_failures_in_a_row.load(Ordering::Relaxed),
+                replica.failures_in_a_row,
             );
             out.family(
                 "zinkhole_sync_rejected",
                 "gauge",
                 "1 while this replica refuses the settings its origin serves (see the log), keeping its last ones.",
             );
-            out.sample(
-                "zinkhole_sync_rejected",
-                &[],
-                u8::from(state.sync_rejected.load(Ordering::Relaxed)),
-            );
+            out.sample("zinkhole_sync_rejected", &[], u8::from(replica.rejected));
             out.family(
                 "zinkhole_sync_state_file_ok",
                 "gauge",
                 "1 if the synced settings can be saved, to start from when the origin is down.",
             );
-            out.sample(
-                "zinkhole_sync_state_file_ok",
-                &[],
-                u8::from(state.saves_work.load(Ordering::Relaxed)),
-            );
+            out.sample("zinkhole_sync_state_file_ok", &[], u8::from(replica.saved));
         }
-        Role::Origin => {
+        SyncStatus::Origin(replicas) => {
             const FETCH: &str = "zinkhole_sync_replica_last_fetch_timestamp_seconds";
             out.family(
                 FETCH,
                 "gauge",
                 "When each replica last fetched the settings, in seconds since the Unix epoch.",
             );
-            let replicas = state
-                .replicas
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            for (replica, at) in replicas.iter() {
-                out.sample(FETCH, &[("replica", &replica.to_string())], at);
+            for (replica, at) in replicas {
+                out.sample(
+                    FETCH,
+                    &[("replica", &replica.to_string())],
+                    unix_seconds(*at),
+                );
             }
         }
     }

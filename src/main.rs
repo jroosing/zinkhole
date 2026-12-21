@@ -34,9 +34,10 @@ enum Command {
         #[arg(long)]
         lists: bool,
     },
-    /// Ask a running server for "localhost"; exit 0 if it answers.
+    /// Ask a running server for "localhost"; exit 0 if it answers (REFUSED is
+    /// an answer too).
     Healthcheck {
-        /// The server's address [default: the first address in the config's
+        /// The server's address [default: the addresses in the config's
         /// server.listen (loopback for a wildcard), else 127.0.0.1:53].
         server: Option<SocketAddr>,
     },
@@ -57,13 +58,16 @@ fn main() -> ExitCode {
         Command::Healthcheck { server } => {
             // Without an address: where the config says it listens; with no
             // readable config, the default port on loopback.
-            let server = server.unwrap_or_else(|| {
-                Config::load(&cli.config).map_or_else(
-                    |_| SocketAddr::from(([127, 0, 0, 1], config::DNS_PORT)),
-                    |config| healthcheck::target(&config),
-                )
-            });
-            match healthcheck::check(server) {
+            let targets = server.map_or_else(
+                || {
+                    Config::load(&cli.config).map_or_else(
+                        |_| vec![SocketAddr::from(([127, 0, 0, 1], config::DNS_PORT))],
+                        |config| config.server.listen_addresses().local_targets(),
+                    )
+                },
+                |server| vec![server],
+            );
+            match healthcheck::check(&targets) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(unhealthy) => fail(&format!("unhealthy: {unhealthy}")),
             }

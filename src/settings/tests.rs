@@ -17,17 +17,26 @@ const SECRET: &str = "0101010101010101010101010101010101010101010101010101010101
 const ADS: &str = "[blocking]\nblock = [\"ads.example\"]\n";
 const TRACKERS: &str = "[blocking]\nblock = [\"tracker.example\"]\n";
 
-fn config(toml: &str) -> Config {
+fn config_on(port: u16, toml: &str) -> Config {
     Config::parse(&format!(
-        "[upstream]\nservers = [\"9.9.9.9\"]\n[server]\nlisten = [\"127.0.0.1:5399\"]\n{toml}"
+        "[upstream]\nservers = [\"9.9.9.9\"]\n[server]\nlisten = [\"127.0.0.1:{port}\"]\n{toml}"
     ))
     .unwrap_or_else(|e| panic!("{e}"))
 }
 
+/// An instance answering DNS on port 5399.
+fn config(toml: &str) -> Config {
+    config_on(5399, toml)
+}
+
+/// An origin, answering DNS on port 5398.
 fn origin_config(settings: &str) -> Config {
-    config(&format!(
-        "[http]\nlisten = [\"127.0.0.1:5380\"]\n[sync]\nrole = \"origin\"\nsecret = \"{SECRET}\"\n{settings}"
-    ))
+    config_on(
+        5398,
+        &format!(
+            "[http]\nlisten = [\"127.0.0.1:5380\"]\n[sync]\nrole = \"origin\"\nsecret = \"{SECRET}\"\n{settings}"
+        ),
+    )
 }
 
 /// A replica that syncs at start and on a Reload: its interval never comes
@@ -43,7 +52,6 @@ fn replica_config(origin: SocketAddr, state_dir: &Path) -> Config {
 /// an origin, its HTTP port.
 struct Instance {
     in_force: Arc<InForce>,
-    metrics: Arc<metrics::State>,
     http: Option<SocketAddr>,
     shutdown: CancellationToken,
     syncing: Option<JoinHandle<()>>,
@@ -56,11 +64,12 @@ impl Drop for Instance {
 }
 
 fn start(config: &Config) -> Instance {
-    let metrics = Arc::new(metrics::State::new(config.role()));
-    let in_force = Arc::new(InForce::start(config, &metrics).unwrap());
+    let in_force = Arc::new(InForce::start(config).unwrap());
     let shutdown = CancellationToken::new();
     let http = in_force.router().map(|router| {
-        let listeners = HttpListeners::bind(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]).unwrap();
+        let listeners =
+            HttpListeners::bind(&std::iter::once((Ipv4Addr::LOCALHOST, 0).into()).collect())
+                .unwrap();
         let address = listeners.addresses()[0];
         tokio::spawn(http::serve(
             listeners,
@@ -73,7 +82,6 @@ fn start(config: &Config) -> Instance {
     let syncing = in_force.syncing(shutdown.clone()).map(tokio::spawn);
     Instance {
         in_force,
-        metrics,
         http,
         shutdown,
         syncing,
@@ -86,13 +94,12 @@ impl Instance {
         matches!(decision, Decision::Blocked(_))
     }
 
-    /// Waits until the Metrics have a line starting with `line`.
-    async fn shows(&self, line: &str) {
-        self.until(line, || {
-            metrics::render_state(&self.metrics)
-                .lines()
-                .any(|l| l.starts_with(line))
-        })
+    /// Waits until this replica's status is as `expected` says.
+    async fn shows(&self, what: &str, expected: impl Fn(ReplicaStatus) -> bool) {
+        self.until(
+            what,
+            || matches!(self.in_force.sync_status(), SyncStatus::Replica(status) if expected(status)),
+        )
         .await;
     }
 
@@ -103,14 +110,13 @@ impl Instance {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        panic!("{what}: {}", metrics::render_state(&self.metrics));
+        panic!("{what}: {:?}", self.in_force.sync_status());
     }
 }
 
 #[test]
 fn alone_the_files_settings_are_in_force_and_a_reload_replaces_them() {
-    let metrics = Arc::default();
-    let in_force = InForce::start(&config(ADS), &metrics).unwrap();
+    let in_force = InForce::start(&config(ADS)).unwrap();
     let blocks = |text: &str| {
         let decision = in_force.policy().decide(&name(text), RecordType::A);
         matches!(decision, Decision::Blocked(_))
@@ -128,14 +134,14 @@ fn alone_the_files_settings_are_in_force_and_a_reload_replaces_them() {
 
 #[test]
 fn a_reload_that_changes_the_role_changes_nothing() {
-    let in_force = InForce::start(&config(ADS), &Arc::default()).unwrap();
-    assert_eq!(
+    let in_force = InForce::start(&config(ADS)).unwrap();
+    assert!(matches!(
         in_force.reload(&origin_config(TRACKERS)),
-        Err(RoleChanged {
+        Err(NeedsRestart::Role {
             from: Role::Alone,
             to: Role::Origin
         })
-    );
+    ));
     let decision = in_force
         .policy()
         .decide(&name("ads.example"), RecordType::A);
@@ -153,29 +159,25 @@ async fn a_replica_follows_its_origin_and_keeps_its_settings_when_it_cannot() {
     replica
         .until("synced at start", || replica.blocks("ads.example"))
         .await;
-    replica
-        .shows("zinkhole_sync_last_success_timestamp_seconds ")
-        .await;
-    origin
-        .shows("zinkhole_sync_replica_last_fetch_timestamp_seconds{replica=\"127.0.0.1\"}")
-        .await;
+    replica.shows("synced", |s| s.last_sync.is_some()).await;
+    let SyncStatus::Origin(replicas) = origin.in_force.sync_status() else {
+        panic!("an origin");
+    };
+    assert!(replicas.contains_key(&Ipv4Addr::LOCALHOST.into()));
 
     // A forwarded zone pointing at the replica itself: invalid there. The
     // origin listens elsewhere, so it may have it.
-    let elsewhere = Config::parse(&format!(
-        "[upstream]\nservers = [\"9.9.9.9\"]\n[server]\nlisten = [\"127.0.0.1:5398\"]\n[http]\nlisten = [\"127.0.0.1:5380\"]\n[sync]\nrole = \"origin\"\nsecret = \"{SECRET}\"\n[local.forward]\n\"lan\" = \"127.0.0.1:5399\"\n"
-    ))
-    .unwrap();
+    let elsewhere = origin_config("[local.forward]\n\"lan\" = \"127.0.0.1:5399\"\n");
     origin.in_force.reload(&elsewhere).unwrap();
     // A Reload of the replica's file syncs at once, and changes nothing
     // itself.
     replica.in_force.reload(&file).unwrap();
-    replica.shows("zinkhole_sync_rejected 1").await;
+    replica.shows("rejected", |s| s.rejected).await;
     assert!(replica.blocks("ads.example"), "the last good settings stay");
     // Polled again, the refused settings are "unchanged": still refused.
     replica.in_force.reload(&file).unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
-    replica.shows("zinkhole_sync_rejected 1").await;
+    replica.shows("rejected", |s| s.rejected).await;
 
     origin.in_force.reload(&origin_config(TRACKERS)).unwrap();
     replica.in_force.reload(&file).unwrap();
@@ -183,14 +185,15 @@ async fn a_replica_follows_its_origin_and_keeps_its_settings_when_it_cannot() {
         .until("the new settings", || replica.blocks("tracker.example"))
         .await;
     assert!(!replica.blocks("ads.example"));
-    replica.shows("zinkhole_sync_rejected 0").await;
-    replica.shows("zinkhole_sync_failures_in_a_row 0").await;
+    replica
+        .shows("synced", |s| !s.rejected && s.failures_in_a_row == 0)
+        .await;
 
     // The origin goes away: failures are counted, the settings stay.
     origin.shutdown.cancel();
     tokio::time::sleep(Duration::from_millis(100)).await;
     replica.in_force.reload(&file).unwrap();
-    replica.shows("zinkhole_sync_failures_in_a_row 1").await;
+    replica.shows("failed", |s| s.failures_in_a_row == 1).await;
     assert!(replica.blocks("tracker.example"));
 }
 
@@ -203,13 +206,13 @@ async fn a_replica_starts_from_its_saved_settings_if_they_are_valid_here() {
     let file = replica_config(origin.http.unwrap(), dir.path());
     let first = start(&file);
     first.until("synced", || first.blocks("ads.example")).await;
-    first.shows("zinkhole_sync_state_file_ok 1").await;
+    first.shows("saved", |s| s.saved).await;
     first
         .until("saved", || dir.path().join("synced-settings").exists())
         .await;
     drop((origin, first));
 
-    let started = InForce::start(&file, &Arc::default()).unwrap();
+    let started = InForce::start(&file).unwrap();
     let decision = started.policy().decide(&name("ads.example"), RecordType::A);
     assert!(
         matches!(decision, Decision::Blocked(_)),
@@ -219,11 +222,34 @@ async fn a_replica_starts_from_its_saved_settings_if_they_are_valid_here() {
     // This instance now listens where the saved settings forward a zone.
     let mut moved = file;
     moved.server.listen = vec!["127.0.0.1:5397".parse().unwrap()];
-    let started = InForce::start(&moved, &Arc::default()).unwrap();
+    let started = InForce::start(&moved).unwrap();
     assert_eq!(
         started.policy().decide(&name("ads.example"), RecordType::A),
         Decision::Upstream
     );
+}
+
+/// The listeners do not move until a restart, so queries for the zone would
+/// come back here.
+#[test]
+fn a_reload_whose_settings_do_not_fit_the_running_server_changes_nothing() {
+    let moved = |settings: &str| config_on(5398, settings);
+    let in_force = InForce::start(&config(ADS)).unwrap();
+    let error = in_force
+        .reload(&moved(&format!(
+            "{TRACKERS}[local.forward]\n\"lan\" = \"127.0.0.1:5399\"\n"
+        )))
+        .unwrap_err();
+    assert!(
+        matches!(&error, NeedsRestart::Server(_)) && error.to_string().contains("restart"),
+        "{error}"
+    );
+    let decide = |text: &str| in_force.policy().decide(&name(text), RecordType::A);
+    assert!(matches!(decide("ads.example"), Decision::Blocked(_)));
+    assert_eq!(decide("tracker.example"), Decision::Upstream);
+
+    in_force.reload(&moved(TRACKERS)).unwrap();
+    assert!(matches!(decide("tracker.example"), Decision::Blocked(_)));
 }
 
 #[tokio::test]
@@ -233,16 +259,29 @@ async fn settings_that_cannot_be_saved_are_in_force_all_the_same() {
     let blocked = dir.path().join("blocked");
     std::fs::write(&blocked, "").unwrap();
     let origin = start(&origin_config(ADS));
-    let replica = start(&replica_config(
-        origin.http.unwrap(),
-        &blocked.join("state"),
-    ));
-    replica.shows("zinkhole_sync_state_file_ok 0").await;
+    let file = replica_config(origin.http.unwrap(), &blocked.join("state"));
+    let replica = start(&file);
+    replica.shows("cannot save", |s| !s.saved).await;
     replica
         .until("synced", || replica.blocks("ads.example"))
         .await;
-    replica.shows("zinkhole_sync_rejected 0").await;
-    replica.shows("zinkhole_sync_state_file_ok 0").await;
+    replica
+        .shows("in force, not saved", |s| {
+            s.last_sync.is_some() && !s.rejected && !s.saved
+        })
+        .await;
+
+    // The disk works again: saved at the next sync, though the origin has
+    // nothing new.
+    std::fs::remove_file(&blocked).unwrap();
+    std::fs::create_dir_all(blocked.join("state")).unwrap();
+    replica.in_force.reload(&file).unwrap();
+    replica.shows("saved after all", |s| s.saved).await;
+    let restarted = InForce::start(&file).unwrap();
+    let decision = restarted
+        .policy()
+        .decide(&name("ads.example"), RecordType::A);
+    assert!(matches!(decision, Decision::Blocked(_)), "{decision:?}");
 }
 
 #[tokio::test]

@@ -15,7 +15,6 @@ const BASE: &str = "[upstream]\nservers = [\"127.0.0.1:9\"]\n";
 struct Setup {
     _dir: tempfile::TempDir,
     path: PathBuf,
-    resolver: Resolver<Upstream>,
     reloader: Reloader,
     in_force: Arc<InForce>,
 }
@@ -31,17 +30,11 @@ fn setup(toml: &str) -> Setup {
     let path = dir.path().join("config.toml");
     write(&path, toml);
     let config = Config::load(&path).unwrap();
-    let in_force = Arc::new(InForce::start(&config, &Arc::default()).unwrap());
-    let resolver = resolver(
-        &config,
-        Arc::clone(in_force.policy()),
-        Upstream::new(&config.upstream).unwrap(),
-    );
+    let in_force = Arc::new(InForce::start(&config).unwrap());
     let reloader = Reloader::new(path.clone(), config, Arc::clone(&in_force), None);
     Setup {
         _dir: dir,
         path,
-        resolver,
         reloader,
         in_force,
     }
@@ -49,7 +42,7 @@ fn setup(toml: &str) -> Setup {
 
 fn decide(setup: &Setup, name: &str) -> Decision {
     setup
-        .resolver
+        .in_force
         .policy()
         .decide(&crate::name::name(name), RecordType::A)
 }
@@ -64,7 +57,7 @@ fn a_reload_applies_local_records_inline_rules_and_list_sources_at_once() {
         &s.path,
         "[blocking]\nlists = [\"/lists/b.txt\"]\nblock = [\"ads.example\"]\nrefresh_hours = 0\n[local.records]\n\"nas.lan\" = \"192.168.1.10\"\n",
     );
-    s.reloader.reload(&s.resolver).unwrap();
+    s.reloader.reload().unwrap();
     assert!(matches!(decide(&s, "nas.lan"), Decision::Local { .. }));
     assert!(matches!(decide(&s, "ads.example"), Decision::Blocked(_)));
     let refresh = s.in_force.refresh_settings();
@@ -83,7 +76,7 @@ fn an_invalid_file_changes_nothing() {
         &s.path,
         "[blocking]\nblock = [\"other.example\"]\nnonsense = 1\n",
     );
-    let error = s.reloader.reload(&s.resolver).unwrap_err();
+    let error = s.reloader.reload().unwrap_err();
     assert!(error.to_string().contains("config.toml"), "{error}");
     assert!(matches!(decide(&s, "ads.example"), Decision::Blocked(_)));
     assert!(matches!(decide(&s, "other.example"), Decision::Upstream));
@@ -99,11 +92,11 @@ fn changing_the_sync_role_is_refused() {
             "[http]\nlisten = [\"127.0.0.1:5380\"]\n[sync]\nrole = \"origin\"\nsecret = \"{secret}\"\n"
         ),
     );
-    let error = s.reloader.reload(&s.resolver).unwrap_err();
+    let error = s.reloader.reload().unwrap_err();
     assert!(
         matches!(
             error,
-            ReloadError::RoleChanged(RoleChanged {
+            ReloadError::NeedsRestart(NeedsRestart::Role {
                 from: Role::Alone,
                 to: Role::Origin
             })
@@ -149,7 +142,7 @@ fn a_changed_sync_section_needs_a_restart() {
 fn the_summary_names_every_outcome_with_its_count() {
     use crate::resolver::Outcome;
 
-    let queries = metrics::Queries::default();
+    let queries = Queries::default();
     queries.record(Outcome::Blocked);
     queries.record(Outcome::Blocked);
     queries.record(Outcome::Local);

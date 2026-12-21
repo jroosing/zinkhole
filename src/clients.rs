@@ -22,6 +22,11 @@ impl AllowedClients {
     }
 }
 
+/// The client of an HTTP request, as [`client`] gives it: an extension on
+/// every request the HTTP port serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Client(pub IpAddr);
+
 /// The client behind the address `from`: an IPv4 client of a dual-stack
 /// socket by its IPv4 address.
 #[must_use]

@@ -64,22 +64,26 @@ impl DomainName {
     }
 
     /// The name in a DNS message. Not checked further: a query may ask for
-    /// any name, and one that could not be in a list simply matches nothing.
-    /// None if a label holds a `.`, which has no unambiguous text form.
+    /// any name, and one that could not be in a list simply matches nothing
+    /// itself. The names above it count all the same, so where its labels end
+    /// must stay clear: a `.` within a label is written `\046`, and a
+    /// backslash `\092`, as in a zone file (RFC 1035, section 5.1).
     #[must_use]
-    pub fn from_wire(name: &Name) -> Option<DomainName> {
+    pub fn from_wire(name: &Name) -> DomainName {
         let mut text = String::with_capacity(name.len());
-        for label in name {
-            if label.contains(&b'.') {
-                return None;
-            }
-            if !text.is_empty() {
+        for (index, label) in name.iter().enumerate() {
+            if index > 0 {
                 text.push('.');
             }
-            text.push_str(&String::from_utf8_lossy(label));
+            for c in String::from_utf8_lossy(label).chars() {
+                match c {
+                    '.' => text.push_str("\\046"),
+                    '\\' => text.push_str("\\092"),
+                    c => text.push(c.to_ascii_lowercase()),
+                }
+            }
         }
-        text.make_ascii_lowercase();
-        Some(DomainName(text.into()))
+        DomainName(text.into())
     }
 
     fn normalized(name: &str) -> DomainName {
@@ -213,7 +217,7 @@ impl<V> FromIterator<(DomainName, V)> for NameMap<V> {
 /// The name a query for `text` asks for, for tests.
 #[cfg(test)]
 pub(crate) fn name(text: &str) -> DomainName {
-    DomainName::from_wire(&Name::from_ascii(text).unwrap()).unwrap()
+    DomainName::from_wire(&Name::from_ascii(text).unwrap())
 }
 
 #[cfg(test)]
@@ -303,9 +307,20 @@ mod tests {
     #[test]
     fn a_name_from_a_message_is_the_one_in_the_lists() {
         assert_eq!(name("NAS.Lan."), DomainName::parse("nas.lan").unwrap());
-        assert_eq!(DomainName::from_wire(&Name::root()).unwrap().as_str(), "");
-        let dotted = Name::from_labels(vec![b"a.b".as_slice(), b"lan".as_slice()]).unwrap();
-        assert_eq!(DomainName::from_wire(&dotted), None);
+        assert_eq!(DomainName::from_wire(&Name::root()).as_str(), "");
+    }
+
+    #[test]
+    fn a_dot_within_a_label_does_not_end_it() {
+        let wire = |labels: &[&[u8]]| {
+            DomainName::from_wire(&Name::from_labels(labels.iter().copied()).unwrap())
+        };
+        let dotted = wire(&[b"a.B", b"lan"]);
+        assert_eq!(dotted.as_str(), "a\\046b.lan");
+        assert_eq!(dotted.parents().collect::<Vec<_>>(), ["lan"]);
+        // Not to be mistaken for one that spells out the escape.
+        assert_ne!(wire(&[b"a\\046b", b"lan"]), dotted);
+        assert!(wire(&[b"a.b"]).is_single_label());
     }
 
     #[test]
